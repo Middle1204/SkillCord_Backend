@@ -139,3 +139,33 @@ def recommend_personal(
 
     scored.sort(key=lambda x: x['score'], reverse=True)
     return scored[:top_k]
+
+
+def recommend_by_text(
+    request_text: str,
+    candidates: list[RecommendationCandidate],
+    top_k: int = 3,
+    min_score: float = 0.1,
+) -> list[RecommendationItem]:
+    """자연어 요청 글과 비슷한 Skill 추천 (Skill 생성 전 '이미 비슷한 Skill이 있어요' 제안용).
+
+    점수 = 단어 겹침(요청 단어 중 Skill에 있는 비율) + 인기도 보정(최대 0.3).
+    단어 겹침이 min_score보다 낮은 Skill은 뺀다.
+    """
+    query_tokens = set(_tokenize(request_text))
+    if not query_tokens:
+        return []
+
+    scored: list[RecommendationItem] = []
+    for c in candidates:
+        c_tokens = _candidate_tokens(c)
+        overlap = len(query_tokens & c_tokens) / len(query_tokens)
+        if overlap < min_score:
+            continue
+        score = overlap + min(_popularity_score(c) * 0.05, 0.3)
+        scored.append(
+            {'skill_id': c['id'], 'score': round(score, 3), 'reason': '요청 내용과 비슷한 Skill'}
+        )
+
+    scored.sort(key=lambda x: x['score'], reverse=True)
+    return scored[:top_k]
