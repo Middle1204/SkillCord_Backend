@@ -1,0 +1,61 @@
+# SkillCord 일자별 작업 로그 (기능 단위 정리)
+
+> 프로젝트 진행 내역을 일자별·기능 단위로 기록한 로그입니다.  
+> 저장소 구성: `SkillCord_Backend` (Django DRF + `ai_engine`), `SkillCord_Frontend` (Vue 3 + TypeScript) 멀티레포 운영
+
+---
+
+## 2026-12-15 (화) — 820건 실데이터·추천 통합 · `dev` 브랜치 전환 · 모델/마이그레이션 확정
+
+### 1. Git 운영 & PR 통합 (`master` / `dev` 분리)
+- `backend`, `frontend` 양쪽 저장소에 `master` 기준 `dev` 통합 개발 브랜치 생성 및 원격 Push
+- 팀원 PR #1~#3 Close (내용이 PR #4에 모두 포함됨)
+- **PR #4 (`feat/ai-recommend-data`)** Base를 `dev`로 변경 → 팀원 확인 질문 5건 답변 코멘트 작성 → `dev`로 Squash Merge 완료 (`ac5bf65`)
+- 기존 로컬 파일럿 작업(`feat/data-collection-pilot`)은 로컬 커밋(`3ccd8ff`)으로 백업 후 `dev` 동기화
+
+### 2. 백엔드 DB 모델 · AI 계약 스키마 · 실데이터 적재 (`feat/be-models-contracts`)
+- **DB 모델 & 시리얼라이저 보완**:
+  - `skills.Skill.tags` (`JSONField`) 추가 및 `SkillListSerializer` · `SkillCreateUpdateSerializer` 반영
+  - `SkillCreateUpdateSerializer.validate()`에서 검증기가 자동 삽입한 승인 단계(`request_user_approval`)가 `steps`에 유지되도록 보완
+  - `agents.AgentGenerationLog.error_code`, `tool_sequence` 필드 추가
+- **AI 계약 스키마 확정 (`ai_engine/contracts.py`)**:
+  - `ALLOWED_TOOLS` 11종에 Tool별 `parameters` JSON Schema 정의 추가
+  - `RecommendationCandidate`에 `tags`, `review_count` 선택 필드 추가
+- **마이그레이션 & 실데이터 적재 검증**:
+  - 6개 앱(`accounts`, `bots`, `skills`, `community`, `agents`, `recommendations`) `0001_initial.py` 생성
+  - `migrate` + `loaddata skills.json` 실행 → **825개 객체(카테고리 5건 + 실데이터 Skill 820건)** 정상 적재 확인
+  - `manage.py check` 이슈 없음 + `pytest -v` **38/38 통과**
+
+---
+
+## 2026-12-14 (월) — AI 엔진 1차 구현 코드리뷰
+
+### AI 엔진 PR #1~#3 리뷰 (`SkillCord_Backend`)
+- **검증기 (`feat/ai-skill-validator`)**: 고위험 Tool 앞 `request_user_approval` 단계 자동 삽입 및 프롬프트 규칙 분리 검토
+- **생성기 (`feat/ai-skill-generator`)**: JSON 파싱 재시도(`MAX_PARSE_RETRIES=1`), `SkillGenerationError` 코드, 유사 Skill 프롬프트 주입 검토
+- **추천기 (`feat/ai-recommender`)**: 자연어 요청 기반 유사 Skill 추천(`recommend_by_text`) 검토
+
+---
+
+## 2026-12-11 (금) — 멀티레포 스켈레톤 구축 & 개발 환경 세팅
+
+### 1. 인프라 · 협업 환경
+- `frontend/` · `backend/` 독립 Git Remote(멀티레포) 구조 확정, 각 `.gitignore` · `.env.example` · `README.md` 작성
+- `backend/venv` 가상환경 생성 및 `requirements.txt` 패키지 설치 (`pytest.ini` 설정 포함)
+
+### 2. Backend 스켈레톤 (`Django 5.2 + DRF`, `master` 초기 Push `ea25709`)
+- 기존 샘플 `articles/` 제거 후 **루트 레벨 Django 앱 6종**(`accounts`, `bots`, `skills`, `community`, `agents`, `recommendations`) 구축
+- `bots/crypto.py` (`Fernet` 양방향 암호화 + Write-Only 마스킹), JWT 인증(`simplejwt`), `AgentGenerateThrottle(5/min)` 구현
+- 팀원 전용 순수 Python `ai_engine/` 및 `data_pipeline/` 골격 구성
+
+### 3. Frontend 스켈레톤 (`Vue 3 + TypeScript + Vite`, `master` 초기 Push `5596d67`)
+- 기존 JS 샘플 제거 후 TypeScript 전환 (`tsconfig*.json`, `vite.config.ts`)
+- `src/types/api.ts`, `src/api/client.ts`(Axios JWT Refresh 인터셉터), Pinia 스토어(`auth.ts`, `bot.ts`), 9개 뷰(`Home`, `SkillExplore`, `SkillDetail`, `MyBot`, `AgentBuilder`, `Recommend`, `Profile`, `LogIn`, `SignUp`) 구현
+
+---
+
+## 2026-12-10 (목) — 통합 기획 · 아키텍처 전환 · ERD 설계
+
+### 기획 & 설계 문서화
+- 12회차 명세서 필수요건(`Django + Vue`, 500+ 실데이터, 커뮤니티, 추천, 보안, 5+ 페이지)에 맞춰 **개인 Discord 봇 등록 + Skill 마켓/평가/추천 플랫폼**으로 기획 통합
+- Notion Agent 작업 공간 허브 및 01~06 하위 설계 페이지 작성, 통합 ERD 이미지(`skillcord_v2_erd.jpg`) 생성 및 첨부
