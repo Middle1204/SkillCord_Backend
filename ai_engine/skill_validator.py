@@ -1,5 +1,11 @@
 """
 선언형 Skill JSON 화이트리스트 및 위험도 검증 모듈.
+
+- Tool 위험도(contracts.ALLOWED_TOOLS의 risk): read / write / high
+- Skill 위험도(ValidationResult.risk_level): low / medium / high
+  (high Tool이 하나라도 있으면 high, write만 있으면 medium, 나머지는 low)
+- 승인 단계(request_user_approval)는 LLM이 아니라 이 검증기가 넣는다.
+  high Tool 바로 앞에 승인 단계가 없으면 자동으로 넣고 order를 1부터 다시 매긴다.
 """
 
 from .contracts import (
@@ -9,9 +15,45 @@ from .contracts import (
     ValidationResult,
 )
 
+APPROVAL_TOOL = 'request_user_approval'
+
+
+def insert_approval_steps(steps: list[dict]) -> list[dict]:
+    """high 위험 Tool 바로 앞에 승인 단계를 넣은 새 steps를 돌려준다.
+
+    - 바로 앞 단계가 이미 같은 Tool에 대한 승인 단계면 다시 넣지 않는다.
+    - order 순으로 정렬한 뒤 1부터 다시 번호를 매긴다.
+    - 입력 리스트는 바꾸지 않는다.
+    """
+    ordered = sorted(
+        steps,
+        key=lambda s: s.get('order', 0) if isinstance(s.get('order'), int) else 0,
+    )
+    result: list[dict] = []
+    for step in ordered:
+        tool_name = step.get('tool')
+        if tool_name in HIGH_RISK_TOOLS:
+            prev = result[-1] if result else None
+            already_approved = (
+                prev is not None
+                and prev.get('tool') == APPROVAL_TOOL
+                and prev.get('args', {}).get('action') in (None, tool_name)
+            )
+            if not already_approved:
+                result.append({'tool': APPROVAL_TOOL, 'args': {'action': tool_name}})
+        result.append(dict(step))
+
+    for idx, step in enumerate(result, start=1):
+        step['order'] = idx
+    return result
+
 
 def validate_skill(skill_payload: dict) -> ValidationResult:
-    """Skill steps가 허용된 Tool 화이트리스트와 스키마를 준수하는지 검증합니다."""
+    """Skill steps가 허용된 Tool 화이트리스트와 스키마를 준수하는지 검증합니다.
+
+    검증을 통과하면 skill_payload['steps']를 승인 단계가 들어간 steps로 바꿔 둔다.
+    (호출하는 쪽이 draft['steps']를 그대로 저장해도 승인 단계가 빠지지 않게 하려는 것)
+    """
     steps = skill_payload.get('steps')
     errors: list[str] = []
 
@@ -48,6 +90,9 @@ def validate_skill(skill_payload: dict) -> ValidationResult:
     if any(tool in HIGH_RISK_TOOLS for tool in seen_tools):
         risk_level = 'high'
         requires_approval = True
+        skill_payload['steps'] = insert_approval_steps(steps)
+        if APPROVAL_TOOL not in seen_tools:
+            required_tools.append(APPROVAL_TOOL)
     elif any(tool in WRITE_RISK_TOOLS for tool in seen_tools):
         risk_level = 'medium'
         requires_approval = False
