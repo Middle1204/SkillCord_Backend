@@ -58,8 +58,9 @@ class AiEngineTests(unittest.TestCase):
         survey = recommend_by_survey({'exclude_high_risk': True}, candidates, top_k=5)
         self.assertEqual([item['skill_id'] for item in survey], [2])
 
+        # 기능이 다른 Skill은 유사도 0.2 미만이라 추천하지 않는다
         similar = recommend_similar(1, candidates, top_k=5)
-        self.assertEqual(len(similar), 1)
+        self.assertEqual(similar, [])
 
 
 if __name__ == '__main__':
