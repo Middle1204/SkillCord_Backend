@@ -5,6 +5,23 @@
 
 ---
 
+## 2026-12-16 (수) — AI/추천 API 연동 완성 · 검색/필터 보완 · 백엔드 통합 테스트 구축
+
+### 1. AI 생성 & 하이브리드 추천 API 연동 (`feat/be-agents-recommend-tests`)
+- **공용 후보 직렬화 분리 (`recommendations/services.py`)**: `build_recommendation_candidates()`로 `tags`와 `review_count=Count('reviews')`를 함께 조회하도록 통합(중복 제거)
+- **`agents/views.py` 고도화 (`views_recommend.patch` 반영 + 보완)**:
+  - 생성 전 `recommend_by_text`로 유사 Skill 최대 5개 프롬프트 주입 및 응답 `similar_skills`(상위 3개) 반환
+  - `SkillGenerationError` (`PARSE_FAILED`, `EMPTY_STEPS`, `LLM_CALL_FAILED`) 및 `VALIDATION_FAILED` 예외 처리 분기 추가, `AgentGenerationLog`에 `error_code`, `token_usage`, `tool_sequence` 기록
+- **`recommendations/views.py` 보완**: 로그인 유저가 `/api/skills/<id>/similar/` 호출 시 내 봇에 이미 장착된 Skill 제외 처리
+- **`skills/views.py` 검색·필터 보완**: SQLite `JSONField` 한글 유니코드 이스케이프 대응 태그 검색(`tags__icontains`) 및 `author` 필터 추가
+
+### 2. Django API & 보안 통합 테스트 (13개 추가 · 총 51개 통과)
+- `accounts/tests.py`, `bots/tests.py`, `skills/tests.py`, `community/tests.py`, `agents/tests.py`, `recommendations/tests.py` 작성
+- JWT 인증/권한(`401`/`403`), Bot Token `Fernet` 암복호화 및 Write-Only 마스킹, 고위험 Tool 승인 자동 삽입, 리뷰 평균 별점 동기화, `AgentGenerateThrottle(5/min -> 429)` 검증
+- `manage.py test` **13/13 통과** + `pytest` **38/38 통과**
+
+---
+
 ## 2026-12-15 (화) — 820건 실데이터·추천 통합 · `dev` 브랜치 전환 · 모델/마이그레이션 확정
 
 ### 1. Git 운영 & PR 통합 (`master` / `dev` 분리)

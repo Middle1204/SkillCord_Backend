@@ -1,3 +1,5 @@
+import json
+
 from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
@@ -34,7 +36,17 @@ class SkillListCreateView(generics.ListCreateAPIView):
         )
         q = self.request.query_params.get('q', '').strip()
         if q:
-            qs = qs.filter(Q(name__icontains=q) | Q(description__icontains=q))
+            escaped_q = json.dumps(q, ensure_ascii=True).strip('"')
+            qs = qs.filter(
+                Q(name__icontains=q)
+                | Q(description__icontains=q)
+                | Q(tags__icontains=q)
+                | Q(tags__icontains=escaped_q)
+            )
+
+        author = self.request.query_params.get('author', '').strip()
+        if author:
+            qs = qs.filter(author__username=author)
 
         category = self.request.query_params.get('category', '').strip()
         if category:
