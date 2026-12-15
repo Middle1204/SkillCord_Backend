@@ -56,6 +56,7 @@ class Skill(models.Model):
     )
     name = models.CharField(max_length=100)
     description = models.TextField()
+    tags = models.JSONField(default=list, blank=True)
     steps = models.JSONField(default=list)
     required_tools = models.JSONField(default=list)
     risk_level = models.CharField(max_length=10, choices=RISK_CHOICES, default=RISK_LOW)
