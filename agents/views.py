@@ -5,8 +5,14 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from ai_engine.contracts import ALLOWED_TOOLS
-from ai_engine.skill_generator import generate_skill
+from ai_engine.recommender import recommend_by_text
+from ai_engine.skill_generator import (
+    ERROR_LLM_CALL,
+    SkillGenerationError,
+    generate_skill,
+)
 from ai_engine.skill_validator import validate_skill
+from recommendations.services import build_recommendation_candidates
 from skills.models import Category, Skill
 from skills.serializers import SkillDetailSerializer
 
@@ -14,23 +20,44 @@ from .models import AgentGenerationLog
 from .serializers import GenerateSkillRequestSerializer
 from .throttles import AgentGenerateThrottle
 
+PROMPT_SIMILAR_SKILLS = 5  # 생성 프롬프트에 넣는 수
+SHOWN_SIMILAR_SKILLS = 3   # 화면에 보여주는 수
+
+
+def _find_similar_skills(prompt: str) -> list[dict]:
+    """요청 글과 비슷한 활성 Skill을 점수 순으로 찾습니다."""
+    skills_by_id, candidates = build_recommendation_candidates()
+    return [
+        {
+            'id': item['skill_id'],
+            'name': skills_by_id[item['skill_id']].name,
+            'description': skills_by_id[item['skill_id']].description,
+            'steps': skills_by_id[item['skill_id']].steps,
+            'score': item['score'],
+            'reason': item['reason'],
+        }
+        for item in recommend_by_text(prompt, candidates, top_k=PROMPT_SIMILAR_SKILLS)
+    ]
+
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 @throttle_classes([AgentGenerateThrottle])
 def generate_skill_view(request):
-    """자연어 요청을 받아 선언형 Skill JSON 초안을 생성·검증하고 로그를 기록합니다."""
+    """자연어 요청을 받아 유사 Skill 참고 후 선언형 Skill JSON을 생성·검증합니다."""
     serializer = GenerateSkillRequestSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     prompt = serializer.validated_data['prompt']
     save_to_community = serializer.validated_data['save_to_community']
 
     try:
+        similar_skills = _find_similar_skills(prompt)
         draft = generate_skill(
             user_prompt=prompt,
             allowed_tools=ALLOWED_TOOLS,
             api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
             base_url=settings.OPENAI_BASE_URL or None,
+            similar_skills=similar_skills,
         )
         validation = validate_skill(draft)
         if not validation.is_valid:
@@ -38,12 +65,21 @@ def generate_skill_view(request):
                 user=request.user,
                 prompt=prompt,
                 status=AgentGenerationLog.STATUS_FAILED,
+                token_usage=draft.get('token_usage', 0),
+                error_code='VALIDATION_FAILED',
                 error_message='; '.join(validation.errors),
             )
             return Response(
-                {'detail': '생성된 Skill이 보안 검증을 통과하지 못했습니다.', 'errors': validation.errors},
+                {
+                    'detail': '생성된 Skill이 보안 검증을 통과하지 못했습니다.',
+                    'error_code': 'VALIDATION_FAILED',
+                    'errors': validation.errors,
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        skill_name = (draft.get('name') or 'generated_skill')[:100]
+        skill_description = draft.get('description') or prompt
 
         saved_skill = None
         if save_to_community:
@@ -55,8 +91,9 @@ def generate_skill_view(request):
                 saved_skill = Skill.objects.create(
                     author=request.user,
                     category=category,
-                    name=draft['name'],
-                    description=draft['description'],
+                    name=skill_name,
+                    description=skill_description,
+                    tags=draft.get('tags', []) if isinstance(draft.get('tags'), list) else [],
                     steps=draft['steps'],
                     required_tools=validation.required_tools,
                     risk_level=validation.risk_level,
@@ -70,11 +107,15 @@ def generate_skill_view(request):
             prompt=prompt,
             status=AgentGenerationLog.STATUS_SUCCESS,
             token_usage=draft.get('token_usage', 0),
+            tool_sequence=validation.required_tools,
         )
 
         payload = {
+            'similar_skills': similar_skills[:SHOWN_SIMILAR_SKILLS],
             'draft': {
                 **draft,
+                'name': skill_name,
+                'description': skill_description,
                 'required_tools': validation.required_tools,
                 'risk_level': validation.risk_level,
                 'requires_approval': validation.requires_approval,
@@ -88,14 +129,34 @@ def generate_skill_view(request):
         }
         return Response(payload, status=status.HTTP_200_OK)
 
+    except SkillGenerationError as exc:
+        AgentGenerationLog.objects.create(
+            user=request.user,
+            prompt=prompt,
+            status=AgentGenerationLog.STATUS_FAILED,
+            token_usage=exc.token_usage,
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+        http_status = (
+            status.HTTP_502_BAD_GATEWAY
+            if exc.code == ERROR_LLM_CALL
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(
+            {'detail': exc.message, 'error_code': exc.code},
+            status=http_status,
+        )
+
     except Exception as exc:  # pragma: no cover - defensive runtime catch
         AgentGenerationLog.objects.create(
             user=request.user,
             prompt=prompt,
             status=AgentGenerationLog.STATUS_FAILED,
+            error_code='UNEXPECTED_ERROR',
             error_message=str(exc),
         )
         return Response(
-            {'detail': 'AI Skill 생성 중 오류가 발생했습니다.'},
+            {'detail': 'AI Skill 생성 중 오류가 발생했습니다.', 'error_code': 'UNEXPECTED_ERROR'},
             status=status.HTTP_502_BAD_GATEWAY,
         )

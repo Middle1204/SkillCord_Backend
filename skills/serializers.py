@@ -25,6 +25,7 @@ class SkillListSerializer(serializers.ModelSerializer):
             'id',
             'name',
             'description',
+            'tags',
             'category',
             'author',
             'risk_level',
@@ -79,6 +80,7 @@ class SkillCreateUpdateSerializer(serializers.ModelSerializer):
             'category_id',
             'name',
             'description',
+            'tags',
             'steps',
             'source_type',
             'source_url',
@@ -86,9 +88,11 @@ class SkillCreateUpdateSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         steps = attrs.get('steps', getattr(self.instance, 'steps', []))
-        result = validate_skill({'steps': steps})
+        payload = {'steps': steps}
+        result = validate_skill(payload)
         if not result.is_valid:
             raise serializers.ValidationError({'steps': result.errors})
+        attrs['steps'] = payload['steps']
         attrs['required_tools'] = result.required_tools
         attrs['risk_level'] = result.risk_level
         attrs['is_executable'] = result.is_executable
