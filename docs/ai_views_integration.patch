@@ -1,0 +1,269 @@
+diff --git a/agents/views.py b/agents/views.py
+index 1bb3234..8154a2c 100644
+--- a/agents/views.py
++++ b/agents/views.py
+@@ -5,7 +5,11 @@ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ 
+ from ai_engine.contracts import ALLOWED_TOOLS
+-from ai_engine.recommender import recommend_by_text
++from datetime import timedelta
++
++from django.utils import timezone
++
++from ai_engine.recommender import PATTERN_DAYS, detect_repeated_patterns, recommend_by_text
+ from ai_engine.skill_generator import (
+     ERROR_LLM_CALL,
+     SkillGenerationError,
+@@ -24,6 +28,22 @@ PROMPT_SIMILAR_SKILLS = 5  # 생성 프롬프트에 넣는 수
+ SHOWN_SIMILAR_SKILLS = 3   # 화면에 보여주는 수
+ 
+ 
++def _pattern_suggestions(user) -> list[dict]:
++    """최근 7일 생성 기록에서 같은 Tool 순서를 3번 이상 만들었으면 저장 제안을 돌려줍니다."""
++    now = timezone.now()
++    logs = list(
++        AgentGenerationLog.objects.filter(
++            user=user, created_at__gte=now - timedelta(days=PATTERN_DAYS)
++        ).values('tool_sequence', 'created_at', 'status', 'generated_skill_id')
++    )
++    saved = list(
++        Skill.objects.filter(author=user).values_list('required_tools', flat=True)
++    ) + list(
++        Skill.objects.filter(bot_installations__bot__owner=user).values_list('required_tools', flat=True)
++    )
++    return detect_repeated_patterns(logs, saved, now)
++
++
+ def _find_similar_skills(prompt: str) -> list[dict]:
+     """요청 글과 비슷한 활성 Skill을 점수 순으로 찾습니다."""
+     skills_by_id, candidates = build_recommendation_candidates()
+@@ -121,6 +141,7 @@ def generate_skill_view(request):
+                 'requires_approval': validation.requires_approval,
+                 'is_executable': validation.is_executable,
+             },
++            'pattern_suggestions': [] if saved_skill else _pattern_suggestions(request.user),
+             'saved_skill': (
+                 SkillDetailSerializer(saved_skill, context={'request': request}).data
+                 if saved_skill
+diff --git a/bots/views.py b/bots/views.py
+index cf24bb1..667df87 100644
+--- a/bots/views.py
++++ b/bots/views.py
+@@ -86,10 +86,11 @@ def my_bot_skills(request):
+         skill=skill,
+         action_type=UserActivityLog.ACTION_INSTALL,
+     )
+-    return Response(
+-        BotInstalledSkillSerializer(installation, context={'request': request}).data,
+-        status=status.HTTP_201_CREATED,
+-    )
++    from recommendations.views import after_install_recommendations
++
++    payload = BotInstalledSkillSerializer(installation, context={'request': request}).data
++    payload['recommended_next'] = after_install_recommendations(request, skill.id)
++    return Response(payload, status=status.HTTP_201_CREATED)
+ 
+ 
+ @api_view(['PATCH', 'DELETE'])
+diff --git a/recommendations/test_ai_links.py b/recommendations/test_ai_links.py
+new file mode 100644
+index 0000000..6040381
+--- /dev/null
++++ b/recommendations/test_ai_links.py
+@@ -0,0 +1,84 @@
++from datetime import timedelta
++
++from django.contrib.auth import get_user_model
++from django.core.cache import cache
++from rest_framework.test import APITestCase
++
++from agents.models import AgentGenerationLog
++from bots.models import Bot
++from community.models import Review
++from skills.models import Category, Skill
++
++User = get_user_model()
++
++
++class AiLinksApiTests(APITestCase):
++    """ai_engine 새 함수와 API 연결 확인 (허브 검색, 장착 후 추천, 공개 검증, 리뷰 요약, 반복 패턴)."""
++
++    def setUp(self):
++        cache.clear()
++        self.user = User.objects.create_user(username='u1', password='Password123!')
++        mod = Category.objects.create(name='모더레이션', slug='moderation')
++        welcome = Category.objects.create(name='환영', slug='welcome')
++
++        def make(name, desc, tags, cat, tools):
++            return Skill.objects.create(
++                category=cat, name=name, description=desc, tags=tags,
++                steps=[{'order': 1, 'tool': tools[0], 'args': {}}], required_tools=tools,
++            )
++
++        self.kick_old = make('kick_inactive', '오래 활동 안 한 멤버 강퇴', ['강퇴', '미활동'], mod, ['kick_member'])
++        self.kick_new = make('kick_new_members', '신입 멤버 강퇴', ['강퇴', '신입'], mod, ['kick_member'])
++        self.welcome = make('welcome_message', '새 멤버 환영 메시지', ['환영', '인사'], welcome, ['get_roles'])
++
++    def tearDown(self):
++        cache.clear()
++
++    def test_hub_search(self):
++        res = self.client.get('/api/recommendations/hub-search/', {'q': '환영 인사 메시지'})
++        self.assertEqual(res.status_code, 200)
++        self.assertEqual(res.data[0]['skill']['id'], self.welcome.id)
++        self.assertEqual(self.client.get('/api/recommendations/hub-search/').data, [])
++
++    def test_install_returns_next_recommendations(self):
++        self.client.force_authenticate(self.user)
++        Bot.objects.create(owner=self.user, name='bot')
++        res = self.client.post('/api/bots/me/skills/', {'skill_id': self.kick_old.id}, format='json')
++        self.assertEqual(res.status_code, 201)
++        ids = [r['skill']['id'] for r in res.data['recommended_next']]
++        self.assertIn(self.kick_new.id, ids)
++        self.assertNotIn(self.kick_old.id, ids)
++
++    def test_publish_check(self):
++        self.client.force_authenticate(self.user)
++        res = self.client.post('/api/skills/publish-check/', {
++            'steps': [{'order': 1, 'tool': 'send_channel_message',
++                       'args': {'channel_id': '123456789012345678', 'content': 'hi'}}],
++            'required_tools': ['send_channel_message'], 'risk_level': 'medium',
++        }, format='json')
++        self.assertEqual(res.status_code, 200)
++        self.assertTrue(res.data['ok'])
++        self.assertEqual(res.data['warnings'][0]['code'], 'HARDCODED_ID')
++
++    def test_review_summary(self):
++        for i, rating in enumerate([5, 4, 2]):
++            author = User.objects.create_user(username=f'r{i}', password='Password123!')
++            Review.objects.create(skill=self.kick_old, author=author, title='승인 좋아요',
++                                  content='승인 단계 덕분에 안심', rating=rating)
++        res = self.client.get(f'/api/skills/{self.kick_old.id}/review-summary/')
++        self.assertEqual(res.status_code, 200)
++        self.assertEqual(res.data['source'], 'rule')
++        self.assertIn('리뷰 3개', res.data['summary'])
++
++    def test_generate_suggests_saving_repeated_pattern(self):
++        self.client.force_authenticate(self.user)
++        # 대체 초안(API 키 없음)의 Tool 순서와 같은 기록 2개 + 이번 생성 1개 = 3번
++        seq = ['get_members', 'send_channel_message']
++        for _ in range(2):
++            AgentGenerationLog.objects.create(user=self.user, prompt='p', status='success', tool_sequence=seq)
++        old = AgentGenerationLog.objects.create(user=self.user, prompt='p', status='success', tool_sequence=seq)
++        AgentGenerationLog.objects.filter(pk=old.pk).update(created_at=old.created_at - timedelta(days=10))
++        res = self.client.post('/api/agents/generate-skill/', {'prompt': '멤버 목록 보여줘'}, format='json')
++        self.assertEqual(res.status_code, 200, res.data)
++        self.assertEqual(res.data['pattern_suggestions'][0]['tool_sequence'], seq)
++        self.assertEqual(res.data['pattern_suggestions'][0]['count'], 3)
+diff --git a/recommendations/urls.py b/recommendations/urls.py
+index b871203..ec09d80 100644
+--- a/recommendations/urls.py
++++ b/recommendations/urls.py
+@@ -5,4 +5,5 @@ from . import views
+ urlpatterns = [
+     path('personal/', views.personal_recommendations, name='recommend-personal'),
+     path('survey/', views.survey_recommendations, name='recommend-survey'),
++    path('hub-search/', views.hub_search, name='recommend-hub-search'),
+ ]
+diff --git a/recommendations/views.py b/recommendations/views.py
+index eb2afd6..3e07c5e 100644
+--- a/recommendations/views.py
++++ b/recommendations/views.py
+@@ -4,9 +4,11 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
+ from rest_framework.response import Response
+ 
+ from ai_engine.recommender import (
++    recommend_after_install,
+     recommend_by_survey,
+     recommend_personal,
+     recommend_similar,
++    search_hub,
+ )
+ from bots.models import BotInstalledSkill
+ from skills.models import Skill
+@@ -100,3 +102,32 @@ def similar_skills(request, pk: int):
+         installed_skill_ids=installed_ids,
+     )
+     return Response(_hydrate_recommendations(request, recs))
++
++
++def _installed_ids(user) -> list[int]:
++    if not user.is_authenticated:
++        return []
++    return list(
++        BotInstalledSkill.objects.filter(bot__owner=user).values_list('skill_id', flat=True)
++    )
++
++
++@api_view(['GET'])
++@permission_classes([AllowAny])
++def hub_search(request):
++    """자연어로 공개 Skill 허브 검색. 예: /api/recommendations/hub-search/?q=신입 강퇴"""
++    query = (request.query_params.get('q') or '').strip()
++    if not query:
++        return Response([])
++    _, candidates = build_recommendation_candidates()
++    recs = search_hub(query, candidates, installed_skill_ids=_installed_ids(request.user))
++    return Response(_hydrate_recommendations(request, recs))
++
++
++def after_install_recommendations(request, skill_id: int) -> list[dict]:
++    """장착 직후 "같이 쓰기 좋은 Skill" 3개 (bots.views에서 호출)."""
++    _, candidates = build_recommendation_candidates()
++    recs = recommend_after_install(
++        skill_id, candidates, installed_skill_ids=_installed_ids(request.user), top_k=3
++    )
++    return _hydrate_recommendations(request, recs)
+diff --git a/skills/urls.py b/skills/urls.py
+index d667357..a7556fb 100644
+--- a/skills/urls.py
++++ b/skills/urls.py
+@@ -11,4 +11,6 @@ urlpatterns = [
+     path('skills/<int:pk>/like/', views.toggle_skill_like, name='skill-toggle-like'),
+     path('skills/<int:pk>/bookmark/', views.toggle_skill_bookmark, name='skill-toggle-bookmark'),
+     path('skills/<int:pk>/similar/', similar_skills, name='skill-similar'),
++    path('skills/publish-check/', views.publish_check, name='skill-publish-check'),
++    path('skills/<int:pk>/review-summary/', views.review_summary, name='skill-review-summary'),
+ ]
+diff --git a/skills/views.py b/skills/views.py
+index bc7cd06..20b1a3d 100644
+--- a/skills/views.py
++++ b/skills/views.py
+@@ -142,3 +142,36 @@ def toggle_skill_bookmark(request, pk: int):
+         UserActivityLog.ACTION_BOOKMARK,
+         'is_bookmarked',
+     )
++
++
++@api_view(['POST'])
++@permission_classes([IsAuthenticated])
++def publish_check(request):
++    """커뮤니티 공개 전 검증 (규칙 1~7). 저장하지 않고 결과만 돌려줍니다."""
++    from ai_engine.skill_validator import check_skill_for_publish
++
++    skill = {
++        'steps': request.data.get('steps'),
++        'required_tools': request.data.get('required_tools', []),
++        'risk_level': request.data.get('risk_level', ''),
++    }
++    return Response(check_skill_for_publish(skill), status=status.HTTP_200_OK)
++
++
++@api_view(['GET'])
++@permission_classes([AllowAny])
++def review_summary(request, pk: int):
++    """Skill 리뷰 요약 (키가 없으면 규칙 기반 요약)."""
++    from django.conf import settings
++
++    from ai_engine.review_summarizer import summarize_reviews
++
++    skill = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
++    reviews = list(skill.reviews.order_by('-created_at').values('rating', 'title', 'content')[:30])
++    return Response(
++        summarize_reviews(
++            reviews,
++            api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
++            base_url=settings.OPENAI_BASE_URL or None,
++        )
++    )
