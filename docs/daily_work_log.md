@@ -5,6 +5,24 @@
 
 ---
 
+## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 패치 적용 · 계약/문서 통합
+
+### 1. 팀원 AI PR 리뷰 및 `dev` 머지 (`SkillCord_Backend`)
+- **PR #5** (`feat/ai-skill-engine` → `dev`, Squash `74c6ed0`): 태그 생성, `cannot_build`(`UNSUPPORTED_REQUEST`) 거절, 인자 JSON Schema 검증(`check_args`), 검증 실패 시 1회 재생성, 공개 전 검증(`check_skill_for_publish`), 고정 ID 감지(`find_hardcoded_ids`)
+- **PR #6** (`feat/ai-hub-pattern` → `dev`, Squash `41e1c7b`): 허브 자연어 검색(`search_hub`), 장착 후 연관 추천(`recommend_after_install`), 7일 내 반복 패턴 감지(`detect_repeated_patterns`), 리뷰 요약(`summarize_reviews`)
+- **PR #7** (`docs/ai-engine-readme` → `dev`, Squash `3188644`): `ai_engine/README.md`, `docs/팀원_공유_1218.md`, `docs/ai_views_integration.patch`
+
+### 2. View 연결 패치 · 계약 통일 · 문서 현행화 (`dev`)
+- **`docs/ai_views_integration.patch` 적용**:
+  - 신규 API 3종 연결: `GET /api/recommendations/hub-search/`, `POST /api/skills/publish-check/`, `GET /api/skills/<id>/review-summary/`
+  - 기존 API 응답 확장 2종: `POST /api/agents/generate-skill/`(`pattern_suggestions`), `POST /api/bots/me/skills/`(`recommended_next` 3개)
+  - API 연결 테스트 `recommendations/test_ai_links.py` (5개) 반영
+- **`ai_engine/contracts.py` 스키마 통일**: `kick_member` · `ban_member`에도 `required: ['user_id']` 추가 (`assign_role` · `remove_role`과 일관화)
+- **`README.md` 현행화**: 브랜치 전략 표기(`main`/`develop` → `master`/`dev`) 수정, 신규 API 3종 및 `ai_engine/README.md` 링크 추가
+- **전체 검증 통과**: `manage.py check` 이슈 없음 · `manage.py test` **18/18 통과** · `pytest` **86/86 통과**
+
+---
+
 ## 2026-12-16 (수) — AI/추천 API 연동 완성 · 검색/필터 보완 · 백엔드 통합 테스트 구축
 
 ### 1. AI 생성 & 하이브리드 추천 API 연동 (`feat/be-agents-recommend-tests`)

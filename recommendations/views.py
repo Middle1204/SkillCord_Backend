@@ -4,9 +4,11 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from ai_engine.recommender import (
+    recommend_after_install,
     recommend_by_survey,
     recommend_personal,
     recommend_similar,
+    search_hub,
 )
 from bots.models import BotInstalledSkill
 from skills.models import Skill
@@ -100,3 +102,32 @@ def similar_skills(request, pk: int):
         installed_skill_ids=installed_ids,
     )
     return Response(_hydrate_recommendations(request, recs))
+
+
+def _installed_ids(user) -> list[int]:
+    if not user.is_authenticated:
+        return []
+    return list(
+        BotInstalledSkill.objects.filter(bot__owner=user).values_list('skill_id', flat=True)
+    )
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def hub_search(request):
+    """자연어로 공개 Skill 허브 검색. 예: /api/recommendations/hub-search/?q=신입 강퇴"""
+    query = (request.query_params.get('q') or '').strip()
+    if not query:
+        return Response([])
+    _, candidates = build_recommendation_candidates()
+    recs = search_hub(query, candidates, installed_skill_ids=_installed_ids(request.user))
+    return Response(_hydrate_recommendations(request, recs))
+
+
+def after_install_recommendations(request, skill_id: int) -> list[dict]:
+    """장착 직후 "같이 쓰기 좋은 Skill" 3개 (bots.views에서 호출)."""
+    _, candidates = build_recommendation_candidates()
+    recs = recommend_after_install(
+        skill_id, candidates, installed_skill_ids=_installed_ids(request.user), top_k=3
+    )
+    return _hydrate_recommendations(request, recs)

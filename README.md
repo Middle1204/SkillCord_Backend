@@ -39,14 +39,15 @@ backend/
 ├── recommendations/             # [백엔드] UserActivityLog, 개인화/문답/유사 Skill 추천 API
 │
 ├── ai_engine/                   # [팀원 전담] 순수 Python AI 모듈 (Django ORM 비의존)
+│   ├── README.md                # 추천 알고리즘 · 생성/검증 규칙 상세 문서
 │   ├── contracts.py             # [공동 합의] ALLOWED_TOOLS 및 입출력 규격
-│   ├── skill_generator.py       # 자연어 -> 선언형 Skill JSON 생성 (Fallback 포함)
-│   ├── skill_validator.py       # 허용 Tool 화이트리스트 & risk_level 검증
-│   ├── recommender.py           # 문답 · 콘텐츠 유사도 · 활동 기반 추천 알고리즘
+│   ├── skill_generator.py       # 자연어 -> 선언형 Skill JSON 생성 (Fallback · 재생성 포함)
+│   ├── skill_validator.py       # 허용 Tool · 인자 검증, 공개 전 검증, risk_level 판별
+│   ├── recommender.py           # 문답 · TF-IDF 유사도 · 허브 검색 · 반복 패턴 감지
+│   ├── review_summarizer.py     # 리뷰 요약 (LLM / 규칙 기반 Fallback)
 │   ├── prompts/
-│   │   └── skill_system.txt     # LLM 시스템 프롬프트 초안
-│   └── tests/
-│       └── test_ai_engine.py    # AI 엔진 단위 테스트
+│   │   └── skill_system.txt     # LLM 시스템 프롬프트
+│   └── tests/                   # AI 엔진 단위 테스트
 │
 └── data_pipeline/               # [팀원/공동] 500+ 실데이터 수집 및 Fixture 변환 스크립트
     ├── README.md
@@ -113,10 +114,12 @@ Copy-Item .env.example .env
 | **Auth** | `POST /api/auth/signup/`, `POST /api/auth/login/`, `POST /api/auth/token/refresh/` | 회원가입, JWT 발급/갱신 | 공개 / Refresh |
 | **Profile** | `GET/PATCH /api/auth/me/`, `GET /api/users/{username}/`, `POST /api/users/{username}/follow/` | 내 프로필, 타인 프로필, 팔로우 토글 | JWT / 공개 |
 | **Bots** | `GET/POST/DELETE /api/bots/me/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/` | 내 봇 관리(토큰 마스킹), 장착 Skill 보드 | JWT (본인) |
-| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/` | 카탈로그 조회/필터, 생성/수정/삭제 | 공개 / JWT |
+| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/`, `POST /api/skills/publish-check/` | 카탈로그 조회/필터, 생성/수정/삭제, 공개 전 검증 | 공개 / JWT |
 | **Interact** | `POST /api/skills/{id}/like/`, `POST /api/skills/{id}/bookmark/` | Skill 좋아요 · 북마크 토글 | JWT |
-| **Community** | `GET/POST /api/skills/{id}/reviews/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 좋아요, 댓글 CRUD | 공개 / JWT |
-| **AI & Rec** | `POST /api/agents/generate-skill/`, `GET /api/recommendations/personal/`, `POST /api/recommendations/survey/`, `GET /api/skills/{id}/similar/` | AI Skill 생성(5/min 제한), 하이브리드 추천 | JWT / 공개 |
+| **Community** | `GET/POST /api/skills/{id}/reviews/`, `GET /api/skills/{id}/review-summary/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 리뷰 요약, 좋아요, 댓글 CRUD | 공개 / JWT |
+| **AI & Rec** | `POST /api/agents/generate-skill/`, `GET /api/recommendations/personal/`, `POST /api/recommendations/survey/`, `GET /api/recommendations/hub-search/`, `GET /api/skills/{id}/similar/` | AI Skill 생성(5/min 제한 · 반복 패턴 제안), 개인화·문답·허브 검색·유사 추천 | JWT / 공개 |
+
+> 추천 알고리즘(TF-IDF + 베이지안 평점 + 인기 점수), Skill 생성/검증 규칙, 에러 코드 상세는 [ai_engine/README.md](./ai_engine/README.md)를 참고하세요.
 
 ---
 
@@ -132,13 +135,13 @@ Copy-Item .env.example .env
 ## 7. Git 협업 규칙 (브랜치 & 커밋 컨벤션)
 
 ### 브랜치 전략
-- `main`: 안정/제출용 브랜치 (**직접 push 금지**)
-- `develop`: 통합 개발 브랜치 (**직접 push 금지**, MR/PR로 병합)
+- `master`: 안정/제출용 브랜치 (**직접 push 금지**)
+- `dev`: 통합 개발 브랜치 (**직접 push 금지**, MR/PR로 병합)
 - 작업 브랜치 네이밍: `<type>/<영역>-<작업내용>`
   - 백엔드: `feat/be-bot-crypto`, `fix/be-review-rating`, `db/be-initial-models`
-  - AI/데이터: `feat/ai-skill-generator`, `feat/ai-recommender`, `feat/data-500-fixture`
+  - AI/데이터: `feat/ai-skill-engine`, `feat/ai-hub-pattern`, `feat/data-500-fixture`
   - 공통/문서: `docs/backend-readme`, `chore/be-requirements`
-- 병합 방식: 작업 브랜치 → `develop` (**Squash and merge**), `develop` → `main` (**Merge commit**)
+- 병합 방식: 작업 브랜치 → `dev` (**Squash and merge**), `dev` → `master` (**Merge commit**)
 
 ### 커밋 컨벤션
 `<type>: <한국어 한 줄 요약>` *(50자 이내, 마침표 생략)*

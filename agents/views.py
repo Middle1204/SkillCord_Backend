@@ -5,7 +5,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from ai_engine.contracts import ALLOWED_TOOLS
-from ai_engine.recommender import recommend_by_text
+from datetime import timedelta
+
+from django.utils import timezone
+
+from ai_engine.recommender import PATTERN_DAYS, detect_repeated_patterns, recommend_by_text
 from ai_engine.skill_generator import (
     ERROR_LLM_CALL,
     SkillGenerationError,
@@ -22,6 +26,22 @@ from .throttles import AgentGenerateThrottle
 
 PROMPT_SIMILAR_SKILLS = 5  # 생성 프롬프트에 넣는 수
 SHOWN_SIMILAR_SKILLS = 3   # 화면에 보여주는 수
+
+
+def _pattern_suggestions(user) -> list[dict]:
+    """최근 7일 생성 기록에서 같은 Tool 순서를 3번 이상 만들었으면 저장 제안을 돌려줍니다."""
+    now = timezone.now()
+    logs = list(
+        AgentGenerationLog.objects.filter(
+            user=user, created_at__gte=now - timedelta(days=PATTERN_DAYS)
+        ).values('tool_sequence', 'created_at', 'status', 'generated_skill_id')
+    )
+    saved = list(
+        Skill.objects.filter(author=user).values_list('required_tools', flat=True)
+    ) + list(
+        Skill.objects.filter(bot_installations__bot__owner=user).values_list('required_tools', flat=True)
+    )
+    return detect_repeated_patterns(logs, saved, now)
 
 
 def _find_similar_skills(prompt: str) -> list[dict]:
@@ -121,6 +141,7 @@ def generate_skill_view(request):
                 'requires_approval': validation.requires_approval,
                 'is_executable': validation.is_executable,
             },
+            'pattern_suggestions': [] if saved_skill else _pattern_suggestions(request.user),
             'saved_skill': (
                 SkillDetailSerializer(saved_skill, context={'request': request}).data
                 if saved_skill

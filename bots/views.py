@@ -86,10 +86,11 @@ def my_bot_skills(request):
         skill=skill,
         action_type=UserActivityLog.ACTION_INSTALL,
     )
-    return Response(
-        BotInstalledSkillSerializer(installation, context={'request': request}).data,
-        status=status.HTTP_201_CREATED,
-    )
+    from recommendations.views import after_install_recommendations
+
+    payload = BotInstalledSkillSerializer(installation, context={'request': request}).data
+    payload['recommended_next'] = after_install_recommendations(request, skill.id)
+    return Response(payload, status=status.HTTP_201_CREATED)
 
 
 @api_view(['PATCH', 'DELETE'])

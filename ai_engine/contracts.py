@@ -128,7 +128,7 @@ ALLOWED_TOOLS: list[dict[str, Any]] = [
                 'user_id': {'type': 'string', 'description': '대상 멤버 ID'},
                 'reason': {'type': 'string', 'description': '강퇴 사유'},
             },
-            'required': [],
+            'required': ['user_id'],
         },
     },
     {
@@ -141,7 +141,7 @@ ALLOWED_TOOLS: list[dict[str, Any]] = [
                 'user_id': {'type': 'string', 'description': '대상 멤버 ID'},
                 'reason': {'type': 'string', 'description': '차단 사유'},
             },
-            'required': [],
+            'required': ['user_id'],
         },
     },
 ]
