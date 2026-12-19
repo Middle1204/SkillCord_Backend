@@ -8,6 +8,8 @@ from ai_engine.skill_generator import (
     ERROR_EMPTY_STEPS,
     ERROR_LLM_CALL,
     ERROR_PARSE_FAILED,
+    ERROR_UNSUPPORTED,
+    MAX_TAGS,
     SkillGenerationError,
     generate_skill,
 )
@@ -80,6 +82,88 @@ class GeneratorTests(unittest.TestCase):
         prompt = calls[0]['messages'][0]['content']
         self.assertIn('similar_5', prompt)
         self.assertNotIn('similar_6', prompt)
+
+
+class TagTests(GeneratorTests.__base__):
+    _run = GeneratorTests._run
+
+    def _with_tags(self, tags):
+        body = '{"name": "x", "steps": [{"order": 1, "tool": "get_members", "args": {}}], "tags": %s}'
+        return self._run([body % tags])[0]['tags']
+
+    def test_tags_are_cleaned(self):
+        self.assertEqual(self._with_tags('["#강퇴", " 신입 ", "강퇴", 3]'), ['강퇴', '신입'])
+
+    def test_tags_given_as_text(self):
+        self.assertEqual(self._with_tags('"#환영, 인사"'), ['환영', '인사'])
+
+    def test_tags_are_capped(self):
+        many = '[' + ','.join(f'"t{i}"' for i in range(9)) + ']'
+        self.assertEqual(len(self._with_tags(many)), MAX_TAGS)
+
+    def test_missing_tags_become_empty_list(self):
+        self.assertEqual(self._run([GOOD])[0]['tags'], [])
+
+    def test_fallback_draft_has_tags(self):
+        self.assertTrue(generate_skill('멤버 보여줘', ALLOWED_TOOLS)['tags'])
+        self.assertTrue(generate_skill('신입 강퇴해줘', ALLOWED_TOOLS)['tags'])
+
+    def test_prompt_asks_for_tags(self):
+        _, calls = self._run([GOOD])
+        self.assertIn('tags', calls[0]['messages'][0]['content'])
+
+
+class UnsupportedRequestTests(GeneratorTests.__base__):
+    _run = GeneratorTests._run
+
+    def test_cannot_build_raises_without_retry(self):
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run(['{"cannot_build": true, "reason": "음성 채널 기능이 없어요."}', GOOD])
+        self.assertEqual(ctx.exception.code, ERROR_UNSUPPORTED)
+        self.assertIn('음성 채널 기능이 없어요.', ctx.exception.message)
+        self.assertEqual(ctx.exception.token_usage, 10)  # 한 번만 호출
+
+    def test_cannot_build_without_reason(self):
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run(['{"cannot_build": true}'])
+        self.assertEqual(ctx.exception.message, '지금 있는 기능으로는 만들 수 없는 요청이에요.')
+
+    def test_cannot_build_false_is_normal(self):
+        body = '{"cannot_build": false, "name": "x", "steps": [{"order": 1, "tool": "get_members", "args": {}}]}'
+        self.assertEqual(self._run([body])[0]['name'], 'x')
+
+    def test_prompt_explains_cannot_build(self):
+        _, calls = self._run([GOOD])
+        self.assertIn('cannot_build', calls[0]['messages'][0]['content'])
+
+
+class RegenerateOnValidationTests(GeneratorTests.__base__):
+    _run = GeneratorTests._run
+    BAD_TOOL = '{"name": "x", "steps": [{"order": 1, "tool": "eval_js", "args": {}}]}'
+    BAD_ARGS = '{"name": "x", "steps": [{"order": 1, "tool": "get_members", "args": {"limit": "많이"}}]}'
+
+    def test_regenerates_once_with_errors(self):
+        draft, calls = self._run([self.BAD_TOOL, GOOD])
+        self.assertEqual(len(calls), 2)
+        self.assertIn('eval_js', calls[1]['messages'][-1]['content'])
+        self.assertEqual(draft['token_usage'], 20)
+
+    def test_unknown_tool_after_retry(self):
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run([self.BAD_TOOL, self.BAD_TOOL])
+        self.assertEqual(ctx.exception.code, 'UNKNOWN_TOOL')
+        self.assertEqual(ctx.exception.message, '지원하지 않는 기능이 들어 있어 Skill을 만들지 못했어요.')
+
+    def test_invalid_args_after_retry(self):
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run([self.BAD_ARGS, self.BAD_ARGS])
+        self.assertEqual(ctx.exception.code, 'INVALID_ARGS')
+
+    def test_retry_is_shared_with_parse_failure(self):
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run(['not json', self.BAD_ARGS, GOOD])
+        self.assertEqual(ctx.exception.code, 'INVALID_ARGS')
+        self.assertEqual(ctx.exception.token_usage, 20)  # 2번만 호출
 
 
 if __name__ == '__main__':
