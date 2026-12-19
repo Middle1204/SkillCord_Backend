@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from ai_engine.recommender import PATTERN_DAYS, detect_repeated_patterns, recommend_by_text
 from ai_engine.skill_generator import (
+    ERROR_LLM_AUTH,
     ERROR_LLM_CALL,
     SkillGenerationError,
     generate_skill,
@@ -159,11 +160,12 @@ def generate_skill_view(request):
             error_code=exc.code,
             error_message=exc.message,
         )
-        http_status = (
-            status.HTTP_502_BAD_GATEWAY
-            if exc.code == ERROR_LLM_CALL
-            else status.HTTP_400_BAD_REQUEST
-        )
+        if exc.code == ERROR_LLM_AUTH:
+            http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif exc.code == ERROR_LLM_CALL:
+            http_status = status.HTTP_502_BAD_GATEWAY
+        else:
+            http_status = status.HTTP_400_BAD_REQUEST
         return Response(
             {'detail': exc.message, 'error_code': exc.code},
             status=http_status,

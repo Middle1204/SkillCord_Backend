@@ -5,7 +5,19 @@
 
 ---
 
-## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 패치 적용 · 계약/문서 통합
+## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 · GMS 실호출 검증
+
+### 3. GMS 실호출 검증 · 프롬프트 튜닝 · 만료 키 예외 처리 (`dev`)
+- **GMS 프록시 자동 연동 보완 (`my_api/settings.py`, `ai_engine/_llm_client.py`)**:
+  - `.env`에서 `OPENAI_BASE_URL=`가 빈 문자열일 때 `openai` SDK가 `UnsupportedProtocol` 오류를 일으키는 문제 해결
+  - `OPENAI_API_KEY` 없이 `GMS_KEY`만 설정하면 기본 GMS 프록시(`https://gms.ssafy.io/gmsapi/api.openai.com/v1`)를 자동 사용하도록 구성
+- **비필수 키 + 만료/오류 키 예외 처리**:
+  - 키 미설정 시 기존 Fallback 초안(`generate_skill`) · 규칙 요약(`summarize_reviews`) 유지
+  - 키가 만료되거나 잘못된 경우 `ERROR_LLM_AUTH` (`LLM_AUTH_REQUIRED`, HTTP `503`)로 `"LLM API 키가 만료되었거나 유효하지 않습니다. 유효한 API 키 설정이 필요합니다."` 예외 반환 (`review_summarizer`는 규칙 요약 fallback + `warning`/`error_code` 포함)
+- **실호출 프롬프트 보완 (`ai_engine/prompts/skill_system.txt`)**:
+  - 위험 도구(`kick_member` 등)를 `cannot_build`로 오인 거절하던 문제와 역할명 미지정 시 실패하던 문제를 규칙 5·8 보완으로 해결
+  - 실제 `GMS_KEY` (`gpt-4o-mini`) 실호출 검증: 신입 환영, 미활동 멤버 강퇴(승인 자동 삽입), 역할 부여, 지원 불가 요청 거절(`UNSUPPORTED_REQUEST`), 리뷰 LLM 요약(`source='llm'`), 잘못된 키 `LLM_AUTH_REQUIRED` 예외 모두 통과
+- **테스트 격리 및 재검증**: `agents/tests.py` · `recommendations/test_ai_links.py`에 `@override_settings` 적용, `manage.py test` **18/18 통과** · `pytest` **88/88 통과**
 
 ### 1. 팀원 AI PR 리뷰 및 `dev` 머지 (`SkillCord_Backend`)
 - **PR #5** (`feat/ai-skill-engine` → `dev`, Squash `74c6ed0`): 태그 생성, `cannot_build`(`UNSUPPORTED_REQUEST`) 거절, 인자 JSON Schema 검증(`check_args`), 검증 실패 시 1회 재생성, 공개 전 검증(`check_skill_for_publish`), 고정 ID 감지(`find_hardcoded_ids`)

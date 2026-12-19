@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from ._llm_client import (
+    AUTH_REQUIRED_MESSAGE,
+    ERROR_LLM_AUTH,
+    create_openai_client,
+    is_llm_auth_error,
+)
 from .contracts import SkillDraft
 from .skill_validator import ERROR_INVALID_ARGS, ERROR_UNKNOWN_TOOL, find_step_errors
 
@@ -135,17 +141,12 @@ def generate_skill(
 
     similar_skills: 비슷한 Skill(name, description, steps) 목록. 주면 프롬프트 참고용으로 넣는다.
     실패하면 SkillGenerationError를 던진다
-    (code: PARSE_FAILED / EMPTY_STEPS / LLM_CALL_FAILED / UNSUPPORTED_REQUEST).
+    (code: PARSE_FAILED / EMPTY_STEPS / LLM_CALL_FAILED / LLM_AUTH_REQUIRED / UNSUPPORTED_REQUEST).
     """
     if not api_key:
         return _fallback_draft(user_prompt)
 
-    from openai import OpenAI  # lazy import so tests work without openai installed
-
-    client_kwargs = {'api_key': api_key}
-    if base_url:
-        client_kwargs['base_url'] = base_url
-    client = OpenAI(**client_kwargs)
+    client = create_openai_client(api_key=api_key, base_url=base_url)
 
     system_prompt = _load_system_prompt()
     tools_text = json.dumps(allowed_tools, ensure_ascii=False)
@@ -168,6 +169,10 @@ def generate_skill(
                 temperature=0.2,
             )
         except Exception as exc:  # openai 예외 종류가 많아서 한 번에 받는다
+            if is_llm_auth_error(exc):
+                raise SkillGenerationError(
+                    ERROR_LLM_AUTH, AUTH_REQUIRED_MESSAGE, total_tokens
+                ) from exc
             raise SkillGenerationError(ERROR_LLM_CALL, str(exc), total_tokens) from exc
 
         total_tokens += getattr(response.usage, 'total_tokens', 0) if response.usage else 0

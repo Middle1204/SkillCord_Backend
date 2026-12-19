@@ -16,6 +16,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if load_dotenv is not None:
     load_dotenv(BASE_DIR / '.env')
 
+# .env에 OPENAI_BASE_URL= 이 비어 있으면 openai SDK가 빈 문자열을 URL로 인식하므로 제거
+if os.environ.get('OPENAI_BASE_URL') == '':
+    os.environ.pop('OPENAI_BASE_URL', None)
+
 
 def _split_csv(value: str, default: list[str]) -> list[str]:
     if not value:
@@ -156,5 +160,8 @@ SIMPLE_JWT = {
 # Security & AI Keys (Server-only)
 BOT_TOKEN_MASTER_KEY = os.getenv('BOT_TOKEN_MASTER_KEY', '')
 OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
-OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', '')
 GMS_KEY = os.getenv('GMS_KEY', '')
+DEFAULT_GMS_BASE_URL = 'https://gms.ssafy.io/gmsapi/api.openai.com/v1'
+OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', '').strip() or (
+    DEFAULT_GMS_BASE_URL if GMS_KEY and not OPENAI_API_KEY else ''
+)

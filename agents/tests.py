@@ -2,12 +2,14 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from agents.models import AgentGenerationLog
 from ai_engine.skill_generator import (
     ERROR_EMPTY_STEPS,
+    ERROR_LLM_AUTH,
     ERROR_LLM_CALL,
     SkillGenerationError,
 )
@@ -16,6 +18,7 @@ from skills.models import Category, Skill
 User = get_user_model()
 
 
+@override_settings(OPENAI_API_KEY='', GMS_KEY='', OPENAI_BASE_URL='')
 class AgentsApiTests(APITestCase):
     def setUp(self):
         cache.clear()
@@ -85,6 +88,15 @@ class AgentsApiTests(APITestCase):
         )
         self.assertEqual(res_502.status_code, status.HTTP_502_BAD_GATEWAY)
         self.assertEqual(res_502.data['error_code'], ERROR_LLM_CALL)
+
+        mock_gen.side_effect = SkillGenerationError(ERROR_LLM_AUTH, '키가 필요합니다.', token_usage=0)
+        res_503 = self.client.post(
+            '/api/agents/generate-skill/',
+            {'prompt': '또 다른 스킬 만들어줘'},
+            format='json',
+        )
+        self.assertEqual(res_503.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(res_503.data['error_code'], ERROR_LLM_AUTH)
 
     def test_agent_generate_throttle_blocks_sixth_request(self):
         self.client.force_authenticate(user=self.user)

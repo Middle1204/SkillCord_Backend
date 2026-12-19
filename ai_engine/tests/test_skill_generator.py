@@ -6,6 +6,7 @@ from unittest import mock
 from ai_engine.contracts import ALLOWED_TOOLS
 from ai_engine.skill_generator import (
     ERROR_EMPTY_STEPS,
+    ERROR_LLM_AUTH,
     ERROR_LLM_CALL,
     ERROR_PARSE_FAILED,
     ERROR_UNSUPPORTED,
@@ -71,6 +72,23 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(SkillGenerationError) as ctx:
             self._run([], raise_exc=RuntimeError('401'))
         self.assertEqual(ctx.exception.code, ERROR_LLM_CALL)
+
+    def test_llm_auth_failure_raises_key_required(self):
+        class FakeAuthError(Exception):
+            status_code = 401
+
+        with self.assertRaises(SkillGenerationError) as ctx:
+            self._run([], raise_exc=FakeAuthError('Invalid API key'))
+        self.assertEqual(ctx.exception.code, ERROR_LLM_AUTH)
+        self.assertIn('유효한 API 키', ctx.exception.message)
+
+    def test_empty_openai_base_url_env_does_not_break_client(self):
+        import os
+        from ai_engine._llm_client import create_openai_client
+
+        with mock.patch.dict(os.environ, {'OPENAI_BASE_URL': ''}):
+            client = create_openai_client(api_key='sk-test')
+            self.assertTrue(str(client.base_url).startswith('https://'))
 
     def test_similar_skills_go_into_system_prompt(self):
         _, calls = self._run([GOOD], similar_skills=[{'name': 'welcome_role', 'description': 'd', 'steps': []}])

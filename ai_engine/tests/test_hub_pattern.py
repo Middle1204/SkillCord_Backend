@@ -123,7 +123,18 @@ class ReviewSummaryTests(unittest.TestCase):
             result = summarize_reviews(REVIEWS, api_key='k')
         self.assertEqual((result['source'], result['token_usage']), ('llm', 7))
         with mock.patch.dict(sys.modules, {'openai': fake(exc=RuntimeError('x'))}):
-            self.assertEqual(summarize_reviews(REVIEWS, api_key='k')['source'], 'rule')
+            res_err = summarize_reviews(REVIEWS, api_key='k')
+            self.assertEqual(res_err['source'], 'rule')
+            self.assertNotIn('error_code', res_err)
+
+        class FakeAuthError(Exception):
+            status_code = 401
+
+        with mock.patch.dict(sys.modules, {'openai': fake(exc=FakeAuthError('expired'))}):
+            res_auth = summarize_reviews(REVIEWS, api_key='k')
+            self.assertEqual(res_auth['source'], 'rule')
+            self.assertEqual(res_auth['error_code'], 'LLM_AUTH_REQUIRED')
+            self.assertIn('유효한 API 키', res_auth['warning'])
 
 
 if __name__ == '__main__':

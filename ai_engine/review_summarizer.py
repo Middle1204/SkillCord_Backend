@@ -9,6 +9,13 @@ import re
 from collections import Counter
 from typing import Optional
 
+from ._llm_client import (
+    AUTH_REQUIRED_MESSAGE,
+    ERROR_LLM_AUTH,
+    create_openai_client,
+    is_llm_auth_error,
+)
+
 MIN_REVIEWS = 3       # 이보다 적으면 요약하지 않음
 MAX_REVIEWS_TO_LLM = 30
 MAX_CHARS_PER_REVIEW = 300
@@ -63,16 +70,12 @@ def summarize_reviews(
         return result
 
     try:
-        from openai import OpenAI
-
-        client_kwargs = {'api_key': api_key}
-        if base_url:
-            client_kwargs['base_url'] = base_url
+        client = create_openai_client(api_key=api_key, base_url=base_url)
         lines = [
             f"- {r.get('rating', '?')}점: {r.get('title', '')} / {str(r.get('content', ''))[:MAX_CHARS_PER_REVIEW]}"
             for r in reviews[:MAX_REVIEWS_TO_LLM]
         ]
-        response = OpenAI(**client_kwargs).chat.completions.create(
+        response = client.chat.completions.create(
             model=model,
             temperature=0.2,
             messages=[
@@ -89,6 +92,8 @@ def summarize_reviews(
             result.update(summary=text, source='llm')
         if response.usage:
             result['token_usage'] = getattr(response.usage, 'total_tokens', 0)
-    except Exception:  # LLM이 실패해도 규칙 기반 요약을 돌려준다
-        pass
+    except Exception as exc:  # LLM이 실패해도 규칙 기반 요약을 돌려준다
+        if is_llm_auth_error(exc):
+            result['error_code'] = ERROR_LLM_AUTH
+            result['warning'] = AUTH_REQUIRED_MESSAGE
     return result

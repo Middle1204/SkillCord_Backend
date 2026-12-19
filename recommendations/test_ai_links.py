@@ -2,6 +2,7 @@ from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from agents.models import AgentGenerationLog
@@ -12,6 +13,7 @@ from skills.models import Category, Skill
 User = get_user_model()
 
 
+@override_settings(OPENAI_API_KEY='', GMS_KEY='', OPENAI_BASE_URL='')
 class AiLinksApiTests(APITestCase):
     """ai_engine 새 함수와 API 연결 확인 (허브 검색, 장착 후 추천, 공개 검증, 리뷰 요약, 반복 패턴)."""
 
