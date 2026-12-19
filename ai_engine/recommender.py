@@ -249,3 +249,106 @@ def recommend_by_text(
         return '요청 내용과 비슷한 Skill'
 
     return _rank(candidates, similarities, top_k, reason_for)
+
+
+# ---------------------------------------------------------------------------
+# 커뮤니티(Skill 공유 허브) 연결
+# ---------------------------------------------------------------------------
+
+HUB_SEARCH_TOP_K = 10
+
+
+def search_hub(
+    query: str,
+    candidates: list[RecommendationCandidate],
+    top_k: int = HUB_SEARCH_TOP_K,
+    installed_skill_ids: list[int] | None = None,
+) -> list[RecommendationItem]:
+    """자연어로 공개 Skill 허브를 검색한다 (예: "신입 오래된 사람 정리하는 거").
+
+    candidates에는 View가 공개(활성) Skill만 넣어 준다. 점수 방식은 recommend_by_text와 같고,
+    이미 내 봇에 장착한 Skill은 뺀다.
+    """
+    installed = set(installed_skill_ids or [])
+    available = [c for c in candidates if c['id'] not in installed]
+    return recommend_by_text(query, available, top_k=top_k)
+
+
+def recommend_after_install(
+    installed_skill_id: int,
+    candidates: list[RecommendationCandidate],
+    installed_skill_ids: list[int] | None = None,
+    top_k: int = 3,
+) -> list[RecommendationItem]:
+    """허브에서 Skill을 가져와 장착한 직후 "이것도 같이 써 보세요" 추천.
+
+    가져온 Skill과 비슷한 Skill 중 아직 장착하지 않은 것을 고른다 (recommend_similar 재사용).
+    """
+    items = recommend_similar(
+        installed_skill_id,
+        candidates,
+        top_k=top_k,
+        installed_skill_ids=installed_skill_ids,
+    )
+    for item in items:
+        item['reason'] = f"가져온 Skill과 함께 쓰기 좋아요 · {item['reason']}"
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 반복 패턴 감지 (「형식·검증 규칙」 ⑤)
+# ---------------------------------------------------------------------------
+
+PATTERN_DAYS = 7      # 기간
+PATTERN_MIN_COUNT = 3  # 횟수
+PATTERN_MESSAGE = '자주 만드는 작업이에요. Skill로 저장해 둘까요?'
+
+
+def _as_datetime(value):
+    from datetime import datetime
+
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace('Z', '+00:00'))
+    return None
+
+
+def detect_repeated_patterns(
+    generation_logs: list[dict],
+    saved_tool_sequences: list[list[str]],
+    now,
+    days: int = PATTERN_DAYS,
+    min_count: int = PATTERN_MIN_COUNT,
+) -> list[dict]:
+    """같은 사용자가 같은 Tool 순서를 반복해서 만들었는지 찾는다.
+
+    generation_logs: 한 사용자의 AgentGenerationLog 목록
+        [{'tool_sequence': [...], 'created_at': datetime 또는 ISO 문자열,
+          'status': 'success', 'generated_skill_id': None}]
+    saved_tool_sequences: 이미 저장·장착한 Skill들의 Tool 순서 (같으면 제안하지 않음)
+    now: 기준 시각 (datetime, created_at과 같은 시간대)
+
+    조건: 최근 days일 안에, 저장하지 않은 성공 기록 중 Tool 순서(인자 무시)가 완전히 같은 것이
+    min_count번 이상. 반환: [{'tool_sequence': [...], 'count': 3, 'message': '...'}] (많은 순)
+    """
+    from datetime import timedelta
+
+    since = now - timedelta(days=days)
+    saved = {tuple(seq) for seq in saved_tool_sequences}
+    counts: Counter[tuple[str, ...]] = Counter()
+    for log in generation_logs:
+        if log.get('status', 'success') != 'success' or log.get('generated_skill_id'):
+            continue
+        created_at = _as_datetime(log.get('created_at'))
+        sequence = tuple(log.get('tool_sequence') or [])
+        if not sequence or created_at is None or created_at < since:
+            continue
+        if sequence not in saved:
+            counts[sequence] += 1
+
+    return [
+        {'tool_sequence': list(sequence), 'count': count, 'message': PATTERN_MESSAGE}
+        for sequence, count in counts.most_common()
+        if count >= min_count
+    ]
