@@ -93,7 +93,8 @@ Copy-Item .env.example .env
 .\venv\Scripts\python.exe manage.py makemigrations
 .\venv\Scripts\python.exe manage.py migrate
 .\venv\Scripts\python.exe manage.py loaddata skills.json
-.\venv\Scripts\python.exe manage.py runserver
+# 실시간 Discord 봇 연결 기능 사용 시 중복 게이트웨이 실행 방지를 위해 --noreload 권장
+.\venv\Scripts\python.exe manage.py runserver --noreload
 ```
 
 ### 4) 점검 및 테스트
@@ -158,7 +159,14 @@ Copy-Item .env.example .env
 
 ---
 
-## 8. 트러블슈팅 & 회고 (제출 시 업데이트)
+## 8. 트러블슈팅 & 회고
 
-- **트러블슈팅 기록**: *(개발 중 겪은 이슈와 해결 방법을 여기에 기록하세요)*
-- **팀원 학습 회고 및 GitLab 커밋 캡처**: *(최종 제출 전 커밋 내역 스크린샷과 회고를 첨부하세요)*
+### 트러블슈팅 기록
+1. **SQLite `JSONField` 한글 태그 검색 누락 (`skills/views.py`)**: SQLite가 JSON 내 한글을 `\uXXXX`로 이스케이프 저장해 `tags__icontains`가 실패하던 문제를 유니코드 이스케이프 문자열 병행 검색으로 해결했습니다.
+2. **`OPENAI_BASE_URL=` 빈 문자열 프로토콜 오류 (`my_api/settings.py`, `ai_engine/_llm_client.py`)**: `.env`에 값이 비어 있을 때 `openai` SDK가 `''`를 URL로 읽어 `UnsupportedProtocol`이 발생하던 문제를 환경변수 정리 및 `GMS_KEY` 전용 기본 프록시(`https://gms.ssafy.io/gmsapi/api.openai.com/v1`) 폴백으로 해결했습니다.
+3. **고위험 도구 프롬프트 오탐 (`ai_engine/prompts/skill_system.txt`)**: 승인 단계 자동 삽입 규칙 때문에 LLM이 `kick_member` 요청을 `cannot_build`로 거절하던 문제를 규칙 5·8 보완으로 해결했습니다.
+4. **Discord Privileged Intent 미설정 시 연결 실패 (`bots/discord_runtime.py`)**: `Message Content` / `Server Members` Intent가 꺼진 테스트 봇에서도 슬래시 커맨드가 동작하도록 기본 Intent 자동 Fallback을 적용했습니다.
+
+### 협업 & 회고 요약
+- `ai_engine/contracts.py`로 Django ORM과 AI 엔진의 입출력을 분리해 Backend·AI 병렬 개발 중 충돌을 최소화했습니다.
+- *(최종 GitLab `12-pjt` 제출 시 팀원별 회고 문단과 커밋 히스토리 캡처를 추가해 주세요.)*
