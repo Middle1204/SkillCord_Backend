@@ -29,7 +29,9 @@ class AgentGenerationLog(models.Model):
     prompt = models.TextField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES)
     token_usage = models.PositiveIntegerField(default=0)
+    error_code = models.CharField(max_length=40, blank=True, default='')
     error_message = models.TextField(blank=True, null=True)
+    tool_sequence = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

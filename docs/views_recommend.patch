@@ -1,0 +1,85 @@
+diff --git a/agents/views.py b/agents/views.py
+index 7163d33..6e330ee 100644
+--- a/agents/views.py
++++ b/agents/views.py
+@@ -1,10 +1,12 @@
+ from django.conf import settings
++from django.db.models import Count
+ from rest_framework import status
+ from rest_framework.decorators import api_view, permission_classes, throttle_classes
+ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ 
+ from ai_engine.contracts import ALLOWED_TOOLS
++from ai_engine.recommender import recommend_by_text
+ from ai_engine.skill_generator import generate_skill
+ from ai_engine.skill_validator import validate_skill
+ from skills.models import Category, Skill
+@@ -15,6 +17,45 @@ from .serializers import GenerateSkillRequestSerializer
+ from .throttles import AgentGenerateThrottle
+ 
+ 
++PROMPT_SIMILAR_SKILLS = 5  # 생성 프롬프트에 넣는 수
++SHOWN_SIMILAR_SKILLS = 3  # 화면에 보여주는 수
++
++
++def _find_similar_skills(prompt: str) -> list[dict]:
++    """요청 글과 비슷한 활성 Skill을 점수 순으로 찾습니다."""
++    skills = {
++        s.id: s
++        for s in Skill.objects.filter(status=Skill.STATUS_ACTIVE)
++        .select_related('category')
++        .annotate(review_count=Count('reviews'))
++    }
++    candidates = [
++        {
++            'id': s.id,
++            'name': s.name,
++            'description': s.description,
++            'category_slug': s.category.slug,
++            'required_tools': s.required_tools,
++            'risk_level': s.risk_level,
++            'avg_rating': float(s.avg_rating),
++            'review_count': s.review_count,
++            'use_count': s.use_count,
++        }
++        for s in skills.values()
++    ]
++    return [
++        {
++            'id': item['skill_id'],
++            'name': skills[item['skill_id']].name,
++            'description': skills[item['skill_id']].description,
++            'steps': skills[item['skill_id']].steps,
++            'score': item['score'],
++            'reason': item['reason'],
++        }
++        for item in recommend_by_text(prompt, candidates, top_k=PROMPT_SIMILAR_SKILLS)
++    ]
++
++
+ @api_view(['POST'])
+ @permission_classes([IsAuthenticated])
+ @throttle_classes([AgentGenerateThrottle])
+@@ -26,11 +67,13 @@ def generate_skill_view(request):
+     save_to_community = serializer.validated_data['save_to_community']
+ 
+     try:
++        similar_skills = _find_similar_skills(prompt)
+         draft = generate_skill(
+             user_prompt=prompt,
+             allowed_tools=ALLOWED_TOOLS,
+             api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
+             base_url=settings.OPENAI_BASE_URL or None,
++            similar_skills=similar_skills,
+         )
+         validation = validate_skill(draft)
+         if not validation.is_valid:
+@@ -73,6 +116,7 @@ def generate_skill_view(request):
+         )
+ 
+         payload = {
++            'similar_skills': similar_skills[:SHOWN_SIMILAR_SKILLS],
+             'draft': {
+                 **draft,
+                 'required_tools': validation.required_tools,

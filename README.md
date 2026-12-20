@@ -39,14 +39,15 @@ backend/
 ├── recommendations/             # [백엔드] UserActivityLog, 개인화/문답/유사 Skill 추천 API
 │
 ├── ai_engine/                   # [팀원 전담] 순수 Python AI 모듈 (Django ORM 비의존)
+│   ├── README.md                # 추천 알고리즘 · 생성/검증 규칙 상세 문서
 │   ├── contracts.py             # [공동 합의] ALLOWED_TOOLS 및 입출력 규격
-│   ├── skill_generator.py       # 자연어 -> 선언형 Skill JSON 생성 (Fallback 포함)
-│   ├── skill_validator.py       # 허용 Tool 화이트리스트 & risk_level 검증
-│   ├── recommender.py           # 문답 · 콘텐츠 유사도 · 활동 기반 추천 알고리즘
+│   ├── skill_generator.py       # 자연어 -> 선언형 Skill JSON 생성 (Fallback · 재생성 포함)
+│   ├── skill_validator.py       # 허용 Tool · 인자 검증, 공개 전 검증, risk_level 판별
+│   ├── recommender.py           # 문답 · TF-IDF 유사도 · 허브 검색 · 반복 패턴 감지
+│   ├── review_summarizer.py     # 리뷰 요약 (LLM / 규칙 기반 Fallback)
 │   ├── prompts/
-│   │   └── skill_system.txt     # LLM 시스템 프롬프트 초안
-│   └── tests/
-│       └── test_ai_engine.py    # AI 엔진 단위 테스트
+│   │   └── skill_system.txt     # LLM 시스템 프롬프트
+│   └── tests/                   # AI 엔진 단위 테스트
 │
 └── data_pipeline/               # [팀원/공동] 500+ 실데이터 수집 및 Fixture 변환 스크립트
     ├── README.md
@@ -92,7 +93,8 @@ Copy-Item .env.example .env
 .\venv\Scripts\python.exe manage.py makemigrations
 .\venv\Scripts\python.exe manage.py migrate
 .\venv\Scripts\python.exe manage.py loaddata skills.json
-.\venv\Scripts\python.exe manage.py runserver
+# 실시간 Discord 봇 연결 기능 사용 시 중복 게이트웨이 실행 방지를 위해 --noreload 권장
+.\venv\Scripts\python.exe manage.py runserver --noreload
 ```
 
 ### 4) 점검 및 테스트
@@ -112,11 +114,13 @@ Copy-Item .env.example .env
 |---|---|---|---|
 | **Auth** | `POST /api/auth/signup/`, `POST /api/auth/login/`, `POST /api/auth/token/refresh/` | 회원가입, JWT 발급/갱신 | 공개 / Refresh |
 | **Profile** | `GET/PATCH /api/auth/me/`, `GET /api/users/{username}/`, `POST /api/users/{username}/follow/` | 내 프로필, 타인 프로필, 팔로우 토글 | JWT / 공개 |
-| **Bots** | `GET/POST/DELETE /api/bots/me/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/` | 내 봇 관리(토큰 마스킹), 장착 Skill 보드 | JWT (본인) |
-| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/` | 카탈로그 조회/필터, 생성/수정/삭제 | 공개 / JWT |
+| **Bots** | `GET/POST/DELETE /api/bots/me/`, `POST /api/bots/me/start/`, `POST /api/bots/me/stop/`, `POST /api/bots/me/sync-commands/`, `GET /api/bots/me/logs/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/`, `POST /api/bots/me/skills/{id}/execute/` | 내 봇 토큰 암호화 관리, 실시간 Discord 연결/중지·명령어 동기화, 장착 Skill 실실행·이력 조회 | JWT (본인) |
+| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/`, `POST /api/skills/publish-check/` | 카탈로그 조회/필터, 생성/수정/삭제, 공개 전 검증 | 공개 / JWT |
 | **Interact** | `POST /api/skills/{id}/like/`, `POST /api/skills/{id}/bookmark/` | Skill 좋아요 · 북마크 토글 | JWT |
-| **Community** | `GET/POST /api/skills/{id}/reviews/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 좋아요, 댓글 CRUD | 공개 / JWT |
-| **AI & Rec** | `POST /api/agents/generate-skill/`, `GET /api/recommendations/personal/`, `POST /api/recommendations/survey/`, `GET /api/skills/{id}/similar/` | AI Skill 생성(5/min 제한), 하이브리드 추천 | JWT / 공개 |
+| **Community** | `GET/POST /api/skills/{id}/reviews/`, `GET /api/skills/{id}/review-summary/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 리뷰 요약, 좋아요, 댓글 CRUD | 공개 / JWT |
+| **AI & Rec** | `POST /api/agents/generate-skill/`, `GET /api/recommendations/personal/`, `POST /api/recommendations/survey/`, `GET /api/recommendations/hub-search/`, `GET /api/skills/{id}/similar/` | AI Skill 생성(5/min 제한 · 반복 패턴 제안), 개인화·문답·허브 검색·유사 추천 | JWT / 공개 |
+
+> 추천 알고리즘(TF-IDF + 베이지안 평점 + 인기 점수), Skill 생성/검증 규칙, 에러 코드 상세는 [ai_engine/README.md](./ai_engine/README.md)를 참고하세요.
 
 ---
 
@@ -132,13 +136,13 @@ Copy-Item .env.example .env
 ## 7. Git 협업 규칙 (브랜치 & 커밋 컨벤션)
 
 ### 브랜치 전략
-- `main`: 안정/제출용 브랜치 (**직접 push 금지**)
-- `develop`: 통합 개발 브랜치 (**직접 push 금지**, MR/PR로 병합)
+- `master`: 안정/제출용 브랜치 (**직접 push 금지**)
+- `dev`: 통합 개발 브랜치 (**직접 push 금지**, MR/PR로 병합)
 - 작업 브랜치 네이밍: `<type>/<영역>-<작업내용>`
   - 백엔드: `feat/be-bot-crypto`, `fix/be-review-rating`, `db/be-initial-models`
-  - AI/데이터: `feat/ai-skill-generator`, `feat/ai-recommender`, `feat/data-500-fixture`
+  - AI/데이터: `feat/ai-skill-engine`, `feat/ai-hub-pattern`, `feat/data-500-fixture`
   - 공통/문서: `docs/backend-readme`, `chore/be-requirements`
-- 병합 방식: 작업 브랜치 → `develop` (**Squash and merge**), `develop` → `main` (**Merge commit**)
+- 병합 방식: 작업 브랜치 → `dev` (**Squash and merge**), `dev` → `master` (**Merge commit**)
 
 ### 커밋 컨벤션
 `<type>: <한국어 한 줄 요약>` *(50자 이내, 마침표 생략)*
@@ -155,7 +159,14 @@ Copy-Item .env.example .env
 
 ---
 
-## 8. 트러블슈팅 & 회고 (제출 시 업데이트)
+## 8. 트러블슈팅 & 회고
 
-- **트러블슈팅 기록**: *(개발 중 겪은 이슈와 해결 방법을 여기에 기록하세요)*
-- **팀원 학습 회고 및 GitLab 커밋 캡처**: *(최종 제출 전 커밋 내역 스크린샷과 회고를 첨부하세요)*
+### 트러블슈팅 기록
+1. **SQLite `JSONField` 한글 태그 검색 누락 (`skills/views.py`)**: SQLite가 JSON 내 한글을 `\uXXXX`로 이스케이프 저장해 `tags__icontains`가 실패하던 문제를 유니코드 이스케이프 문자열 병행 검색으로 해결했습니다.
+2. **`OPENAI_BASE_URL=` 빈 문자열 프로토콜 오류 (`my_api/settings.py`, `ai_engine/_llm_client.py`)**: `.env`에 값이 비어 있을 때 `openai` SDK가 `''`를 URL로 읽어 `UnsupportedProtocol`이 발생하던 문제를 환경변수 정리 및 `GMS_KEY` 전용 기본 프록시(`https://gms.ssafy.io/gmsapi/api.openai.com/v1`) 폴백으로 해결했습니다.
+3. **고위험 도구 프롬프트 오탐 (`ai_engine/prompts/skill_system.txt`)**: 승인 단계 자동 삽입 규칙 때문에 LLM이 `kick_member` 요청을 `cannot_build`로 거절하던 문제를 규칙 5·8 보완으로 해결했습니다.
+4. **Discord Privileged Intent 미설정 시 연결 실패 (`bots/discord_runtime.py`)**: `Message Content` / `Server Members` Intent가 꺼진 테스트 봇에서도 슬래시 커맨드가 동작하도록 기본 Intent 자동 Fallback을 적용했습니다.
+
+### 협업 & 회고 요약
+- `ai_engine/contracts.py`로 Django ORM과 AI 엔진의 입출력을 분리해 Backend·AI 병렬 개발 중 충돌을 최소화했습니다.
+- *(최종 GitLab `12-pjt` 제출 시 팀원별 회고 문단과 커밋 히스토리 캡처를 추가해 주세요.)*

@@ -3,7 +3,10 @@
 
 규칙:
 1. 반드시 JSON 객체로만 응답하세요.
-2. 출력 키: name (snake_case), description (한국어), category_slug (moderation|utility|welcome|analytics|alert), steps (배열)
+2. 출력 키: name (snake_case), description (한국어), category_slug (moderation|utility|welcome|analytics|alert), tags (검색용 한국어 태그 2~5개, 예: ["강퇴", "신입"]), steps (배열)
 3. steps 각 요소는 { "order": number, "tool": string, "args": object } 형식입니다.
 4. Allowed Tools에 없는 임의의 도구 이름이나 JavaScript/Python 코드를 절대 생성하지 마세요.
-5. kick_member, ban_member, remove_role 등 위험 도구를 포함할 경우 반드시 직전에 request_user_approval 단계를 넣으세요.
+5. request_user_approval(승인) 단계는 직접 넣지 마세요. 단, 위험 도구(kick_member, ban_member, remove_role) 자체는 정상 사용 가능하므로 cannot_build로 거절하지 말고 해당 위험 도구를 steps에 포함하세요. 앞의 승인 단계는 시스템이 자동으로 추가합니다.
+6. "Similar Skills"가 주어지면 그 구성을 참고하되, 사용자 요청에 맞게 새로 작성하세요.
+7. Allowed Tools만으로 요청을 처리할 수 없으면 steps를 억지로 만들지 말고 {"cannot_build": true, "reason": "<한국어 한 문장 이유>"}만 응답하세요.
+8. 채널·멤버·역할 ID 같은 서버 고유의 숫자 ID는 직접 쓰지 마세요. 앞 단계가 있는 경우 user_id를 비우면 바로 앞 단계 결과가 대상이 되며, role_name 등 문자열 인자가 비어 있으면 "대상역할" 같은 자리표시자를 넣어 steps를 완성하세요.

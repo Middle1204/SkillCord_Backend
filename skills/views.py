@@ -1,3 +1,5 @@
+import json
+
 from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
@@ -34,7 +36,17 @@ class SkillListCreateView(generics.ListCreateAPIView):
         )
         q = self.request.query_params.get('q', '').strip()
         if q:
-            qs = qs.filter(Q(name__icontains=q) | Q(description__icontains=q))
+            escaped_q = json.dumps(q, ensure_ascii=True).strip('"')
+            qs = qs.filter(
+                Q(name__icontains=q)
+                | Q(description__icontains=q)
+                | Q(tags__icontains=q)
+                | Q(tags__icontains=escaped_q)
+            )
+
+        author = self.request.query_params.get('author', '').strip()
+        if author:
+            qs = qs.filter(author__username=author)
 
         category = self.request.query_params.get('category', '').strip()
         if category:
@@ -129,4 +141,37 @@ def toggle_skill_bookmark(request, pk: int):
         SkillBookmark,
         UserActivityLog.ACTION_BOOKMARK,
         'is_bookmarked',
+    )
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def publish_check(request):
+    """커뮤니티 공개 전 검증 (규칙 1~7). 저장하지 않고 결과만 돌려줍니다."""
+    from ai_engine.skill_validator import check_skill_for_publish
+
+    skill = {
+        'steps': request.data.get('steps'),
+        'required_tools': request.data.get('required_tools', []),
+        'risk_level': request.data.get('risk_level', ''),
+    }
+    return Response(check_skill_for_publish(skill), status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def review_summary(request, pk: int):
+    """Skill 리뷰 요약 (키가 없으면 규칙 기반 요약)."""
+    from django.conf import settings
+
+    from ai_engine.review_summarizer import summarize_reviews
+
+    skill = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
+    reviews = list(skill.reviews.order_by('-created_at').values('rating', 'title', 'content')[:30])
+    return Response(
+        summarize_reviews(
+            reviews,
+            api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
+            base_url=settings.OPENAI_BASE_URL or None,
+        )
     )
