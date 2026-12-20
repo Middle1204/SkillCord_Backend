@@ -5,7 +5,21 @@
 
 ---
 
-## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 · GMS 실호출 검증
+## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 · GMS 실호출 검증 · Discord 봇 실연동 런타임
+
+### 4. 실제 Discord 봇 런타임 · 실행기 · 웹 패널 제어 API 구현 (`dev`)
+- **패키지 & 모델 (`requirements.txt`, `bots/models.py`, `bots/migrations/0002_*`)**:
+  - `discord.py>=2.4,<3.0` 추가 및 설치
+  - `Bot`에 `discord_user_id`, `discord_username`, `owner_discord_id`, `last_error` 추가, `BotInstalledSkill.command_name` 추가, `BotExecutionLog` 실행 이력 모델 생성
+- **선언형 Skill Discord 실실행기 (`bots/executor.py`)**:
+  - `ALLOWED_TOOLS` 11종(`get_members`, `get_member_by_id`, `get_roles`, `get_members_by_role`, `filter_members_by_join_date`, `send_channel_message`, `assign_role`, `remove_role`, `kick_member`, `ban_member`, `request_user_approval`) 실제 Discord API 호출 매핑
+  - `custom_config`(`channel_id`, `role_name`, `user_id`) 자동 주입 및 앞 단계 조회 결과 연쇄 전달
+- **멀티-봇 런타임 매니저 (`bots/discord_runtime.py`)**:
+  - 슬래시 커맨드(`/skills`, `/run`, `/create_skill` + 장착 Skill 동적 슬래시 커맨드 동기화), `@봇` 멘션 자연어 요청 처리, `!명령어` 접두어 실행(Privileged Intent 미설정 시 기본 Intent 자동 Fallback)
+  - Discord 내 `[승인 후 실행]`/`[취소]` 버튼(`ApprovalView`) 및 AI 생성 초안 `[내 봇에 장착]`/`[마켓에 공개 저장]`/`[지금 바로 실행]` 버튼(`GeneratedSkillActionView`) — 관리자 또는 등록된 봇 소유자 권한 검증
+- **봇 제어 API (`bots/views.py`, `bots/urls.py`, `bots/serializers.py`)**:
+  - `POST /api/bots/me/start/`, `/stop/`, `/sync-commands/`, `GET /api/bots/me/logs/`, `POST /api/bots/me/skills/<id>/execute/`
+- **검증**: `manage.py test` **20/20 통과** · `pytest` **88/88 통과**
 
 ### 3. GMS 실호출 검증 · 프롬프트 튜닝 · 만료 키 예외 처리 (`dev`)
 - **GMS 프록시 자동 연동 보완 (`my_api/settings.py`, `ai_engine/_llm_client.py`)**:

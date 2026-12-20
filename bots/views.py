@@ -8,14 +8,25 @@ from rest_framework.response import Response
 from recommendations.models import UserActivityLog
 from skills.models import Skill
 
-from .models import Bot, BotInstalledSkill
+from .discord_runtime import bot_manager
+from .executor import sanitize_command_name
+from .models import Bot, BotExecutionLog, BotInstalledSkill
 from .serializers import (
+    BotExecutionLogSerializer,
     BotInstalledSkillSerializer,
     BotSerializer,
     BotSkillInstallSerializer,
     BotSkillUpdateSerializer,
     BotUpsertSerializer,
 )
+
+
+def _sync_if_running(bot_id: int) -> None:
+    if bot_manager.get_status(bot_id).get('is_running'):
+        try:
+            bot_manager.sync_commands(bot_id)
+        except Exception:
+            pass
 
 
 @api_view(['GET', 'POST', 'DELETE'])
@@ -41,6 +52,7 @@ def my_bot_detail(request):
         )
 
     bot = get_object_or_404(Bot, owner=request.user)
+    bot_manager.stop_bot(bot.id)
     bot.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -75,9 +87,14 @@ def my_bot_skills(request):
             status=status.HTTP_409_CONFLICT,
         )
 
+    cmd_name = sanitize_command_name(
+        serializer.validated_data.get('command_name') or skill.name,
+        fallback_id=skill.id,
+    )
     installation = BotInstalledSkill.objects.create(
         bot=bot,
         skill=skill,
+        command_name=cmd_name,
         custom_config=serializer.validated_data.get('custom_config', {}),
     )
     Skill.objects.filter(pk=skill.pk).update(use_count=F('use_count') + 1)
@@ -86,6 +103,7 @@ def my_bot_skills(request):
         skill=skill,
         action_type=UserActivityLog.ACTION_INSTALL,
     )
+    _sync_if_running(bot.id)
     from recommendations.views import after_install_recommendations
 
     payload = BotInstalledSkillSerializer(installation, context={'request': request}).data
@@ -102,6 +120,7 @@ def my_bot_skill_detail(request, pk: int):
         pk=pk,
         bot__owner=request.user,
     )
+    bot_id = installation.bot_id
     if request.method == 'PATCH':
         serializer = BotSkillUpdateSerializer(
             installation,
@@ -110,9 +129,95 @@ def my_bot_skill_detail(request, pk: int):
         )
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        _sync_if_running(bot_id)
         return Response(
             BotInstalledSkillSerializer(installation, context={'request': request}).data
         )
 
     installation.delete()
+    _sync_if_running(bot_id)
     return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def my_bot_start(request):
+    """암호화 저장된 토큰으로 내 Discord 봇을 실제 온라인 연결하고 명령어를 동기화."""
+    bot = get_object_or_404(Bot, owner=request.user)
+    try:
+        bot_manager.start_bot(bot.id)
+    except Exception as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    bot.refresh_from_db()
+    return Response(BotSerializer(bot, context={'request': request}).data)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def my_bot_stop(request):
+    """실행 중인 내 Discord 봇 연결을 중지."""
+    bot = get_object_or_404(Bot, owner=request.user)
+    bot_manager.stop_bot(bot.id)
+    bot.refresh_from_db()
+    return Response(BotSerializer(bot, context={'request': request}).data)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def my_bot_sync_commands(request):
+    """장착된 활성 Skill 목록을 Discord 슬래시 커맨드로 수동 동기화."""
+    bot = get_object_or_404(Bot, owner=request.user)
+    if not bot_manager.get_status(bot.id).get('is_running'):
+        return Response(
+            {'detail': '봇이 오프라인입니다. 먼저 봇 연결(실행)을 시작해 주세요.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    cmds = bot_manager.sync_commands(bot.id)
+    bot.refresh_from_db()
+    return Response(
+        {
+            'synced_commands': cmds,
+            'bot': BotSerializer(bot, context={'request': request}).data,
+        }
+    )
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def my_bot_skill_execute(request, pk: int):
+    """웹 패널에서 장착된 Skill을 실제 연결된 Discord 서버에서 즉시 실행."""
+    installation = get_object_or_404(
+        BotInstalledSkill.objects.select_related('skill', 'bot'),
+        pk=pk,
+        bot__owner=request.user,
+    )
+    if not installation.skill.is_executable:
+        return Response(
+            {'detail': '실행 가능한 steps가 없는 참고용 Skill입니다.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if installation.skill.risk_level == Skill.RISK_HIGH and not request.data.get('confirmed'):
+        return Response(
+            {'detail': '고위험 Skill 실행 전 사용자 확인(confirmed=true)이 필요합니다.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        result = bot_manager.execute_from_web(
+            installation.bot_id,
+            installation.id,
+            guild_id=str(request.data.get('guild_id') or ''),
+            channel_id=str(request.data.get('channel_id') or ''),
+            actor_name=request.user.username,
+        )
+    except Exception as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    return Response(result, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def my_bot_logs(request):
+    """내 봇의 최근 Discord/웹 실행 이력 조회."""
+    bot = get_object_or_404(Bot, owner=request.user)
+    logs = BotExecutionLog.objects.filter(bot=bot)[:30]
+    return Response(BotExecutionLogSerializer(logs, many=True).data)

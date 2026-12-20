@@ -113,7 +113,7 @@ Copy-Item .env.example .env
 |---|---|---|---|
 | **Auth** | `POST /api/auth/signup/`, `POST /api/auth/login/`, `POST /api/auth/token/refresh/` | 회원가입, JWT 발급/갱신 | 공개 / Refresh |
 | **Profile** | `GET/PATCH /api/auth/me/`, `GET /api/users/{username}/`, `POST /api/users/{username}/follow/` | 내 프로필, 타인 프로필, 팔로우 토글 | JWT / 공개 |
-| **Bots** | `GET/POST/DELETE /api/bots/me/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/` | 내 봇 관리(토큰 마스킹), 장착 Skill 보드 | JWT (본인) |
+| **Bots** | `GET/POST/DELETE /api/bots/me/`, `POST /api/bots/me/start/`, `POST /api/bots/me/stop/`, `POST /api/bots/me/sync-commands/`, `GET /api/bots/me/logs/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/`, `POST /api/bots/me/skills/{id}/execute/` | 내 봇 토큰 암호화 관리, 실시간 Discord 연결/중지·명령어 동기화, 장착 Skill 실실행·이력 조회 | JWT (본인) |
 | **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/`, `POST /api/skills/publish-check/` | 카탈로그 조회/필터, 생성/수정/삭제, 공개 전 검증 | 공개 / JWT |
 | **Interact** | `POST /api/skills/{id}/like/`, `POST /api/skills/{id}/bookmark/` | Skill 좋아요 · 북마크 토글 | JWT |
 | **Community** | `GET/POST /api/skills/{id}/reviews/`, `GET /api/skills/{id}/review-summary/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 리뷰 요약, 좋아요, 댓글 CRUD | 공개 / JWT |
