@@ -66,6 +66,13 @@ class RecommendationsApiTests(APITestCase):
         self.assertNotIn(self.kick.id, ids)
         self.assertEqual(ids[0], self.greet.id)
 
+        blank_res = self.client.post(
+            '/api/recommendations/survey/',
+            {'purpose': '', 'server_size': 'small', 'preferred_categories': [], 'exclude_high_risk': False},
+            format='json',
+        )
+        self.assertEqual(blank_res.status_code, status.HTTP_200_OK)
+
     def test_personal_and_similar_exclude_bot_installed_skills(self):
         bot = Bot.objects.create(owner=self.user, name='RecBot')
         BotInstalledSkill.objects.create(bot=bot, skill=self.warn)

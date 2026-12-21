@@ -2,7 +2,7 @@ from rest_framework import serializers
 
 
 class SurveyRecommendationSerializer(serializers.Serializer):
-    purpose = serializers.CharField(max_length=100, required=False, default='')
+    purpose = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
     server_size = serializers.ChoiceField(
         choices=['small', 'medium', 'large'],
         required=False,
