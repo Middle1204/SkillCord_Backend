@@ -1,3 +1,5 @@
+import logging
+
 from django.db.models import F
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -20,13 +22,15 @@ from .serializers import (
     BotUpsertSerializer,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _sync_if_running(bot_id: int) -> None:
     if bot_manager.get_status(bot_id).get('is_running'):
         try:
             bot_manager.sync_commands(bot_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning('Command sync failed for bot %s: %s', bot_id, exc)
 
 
 @api_view(['GET', 'POST', 'DELETE'])

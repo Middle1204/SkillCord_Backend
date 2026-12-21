@@ -271,6 +271,30 @@ class BotsSecurityAndApiTests(APITestCase):
         self.assertFalse(status_data['uses_privileged_intents'])
         mgr.shutdown_all()
 
+    def test_sync_commands_registers_dynamic_skill_slash_commands(self):
+        import discord
+        from bots.discord_runtime import SkillCordBot
+        from bots.models import BotInstalledSkill
+
+        bot = Bot.objects.create(owner=self.owner, name='CmdBot')
+        BotInstalledSkill.objects.create(
+            bot=bot,
+            skill=self.skill,
+            command_name='my_role_cmd',
+            is_enabled=True,
+        )
+        client = SkillCordBot(
+            bot_id=bot.id,
+            owner_discord_id='',
+            target_guild_id='',
+            intents=discord.Intents.default(),
+        )
+        client.tree.sync = AsyncMock()
+        synced = async_to_sync(client.sync_commands)()
+        self.assertIn('my_role_cmd', synced)
+        tree_names = [cmd.name for cmd in client.tree.get_commands()]
+        self.assertIn('my_role_cmd', tree_names)
+
     def _encrypt(self, raw: str) -> str:
         from bots.crypto import encrypt_bot_token
         return encrypt_bot_token(raw)

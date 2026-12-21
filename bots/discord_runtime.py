@@ -629,37 +629,11 @@ class SkillCordBot(discord.Client):
             registered.append(cmd_name)
 
             captured = dict(item)
-            bot_ref = self
-
-            async def _dynamic_callback(interaction: discord.Interaction, _item=captured) -> None:
-                if _item['risk_level'] == Skill.RISK_HIGH and not _is_authorized_actor(
-                    bot_ref.owner_discord_id, interaction.user, interaction.guild
-                ):
-                    await interaction.response.send_message(
-                        '고위험 Skill은 서버 관리자 또는 봇 등록 소유자만 실행할 수 있습니다.',
-                        ephemeral=True,
-                    )
-                    return
-                await interaction.response.defer(ephemeral=False)
-                result = await bot_ref.run_steps_with_channel_approval(
-                    guild=interaction.guild,
-                    channel=interaction.channel,
-                    skill_id=_item['skill_id'],
-                    skill_name=_item['skill_name'],
-                    steps=_item['steps'],
-                    custom_config=_item['custom_config'],
-                    trigger_source=BotExecutionLog.SOURCE_SLASH,
-                    actor_name=interaction.user.display_name,
-                    actor_discord_id=str(interaction.user.id),
-                )
-                prefix = '✅' if result.status == 'success' else ('🛑' if result.status == 'cancelled' else '❌')
-                await interaction.followup.send(f'{prefix} **{_item["skill_name"]}** 결과: {result.summary}')
-
             self.tree.add_command(
                 app_commands.Command(
                     name=cmd_name,
                     description=captured['description'][:100],
-                    callback=_dynamic_callback,
+                    callback=self._make_skill_slash_callback(captured),
                 )
             )
 
@@ -673,6 +647,36 @@ class SkillCordBot(discord.Client):
 
         self.synced_commands = registered
         return registered
+
+    def _make_skill_slash_callback(self, item: dict[str, Any]):
+        """discord.py CommandTree가 옵션을 오인하지 않도록 단일 interaction 인자 콜백을 생성한다."""
+        bot_ref = self
+
+        async def _dynamic_callback(interaction: discord.Interaction) -> None:
+            if item['risk_level'] == Skill.RISK_HIGH and not _is_authorized_actor(
+                bot_ref.owner_discord_id, interaction.user, interaction.guild
+            ):
+                await interaction.response.send_message(
+                    '고위험 Skill은 서버 관리자 또는 봇 등록 소유자만 실행할 수 있습니다.',
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer(ephemeral=False)
+            result = await bot_ref.run_steps_with_channel_approval(
+                guild=interaction.guild,
+                channel=interaction.channel,
+                skill_id=item['skill_id'],
+                skill_name=item['skill_name'],
+                steps=item['steps'],
+                custom_config=item['custom_config'],
+                trigger_source=BotExecutionLog.SOURCE_SLASH,
+                actor_name=interaction.user.display_name,
+                actor_discord_id=str(interaction.user.id),
+            )
+            prefix = '✅' if result.status == 'success' else ('🛑' if result.status == 'cancelled' else '❌')
+            await interaction.followup.send(f'{prefix} **{item["skill_name"]}** 결과: {result.summary}')
+
+        return _dynamic_callback
 
     async def on_ready(self) -> None:
         try:
