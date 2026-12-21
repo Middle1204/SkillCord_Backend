@@ -10,7 +10,6 @@
 """
 
 import math
-import re
 from collections import Counter
 
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -34,6 +33,8 @@ SIMILARITY_WEIGHT, RATING_WEIGHT, POPULARITY_WEIGHT = 0.6, 0.25, 0.15
 MIN_SIMILARITY = 0.2  # 이보다 낮으면 후보에서 뺌
 SIMILAR_FOUND_THRESHOLD = 0.5  # 이 이상이면 "비슷한 Skill이 이미 있어요"
 BAYESIAN_REVIEW_COUNT = 5  # 베이지안 평균의 C
+SURVEY_MIN_SIMILARITY = 0.25  # 문답 추천: 운영 목적 문장과의 유사도가 이보다 낮으면 목적 연관으로 보지 않음
+SURVEY_SIMILARITY_SCALE = 6.0  # 문답 추천: 유사도(0~1)를 점수에 더할 때 곱하는 값
 
 # 추천 이유에 보여줄 카테고리 이름 (skills.json Category와 같은 이름)
 CATEGORY_NAMES = {
@@ -45,16 +46,6 @@ CATEGORY_NAMES = {
 }
 
 
-def _tokenize(text: str) -> list[str]:
-    return re.findall(r'[0-9a-zA-Z가-힣_]+', text.lower())
-
-
-def _candidate_tokens(c: RecommendationCandidate) -> set[str]:
-    tokens = _tokenize(f"{c['name']} {c['description']} {c['category_slug']}")
-    tokens.extend(t.lower() for t in c.get('required_tools', []))
-    return set(tokens)
-
-
 def _popularity_score(c: RecommendationCandidate) -> float:
     return float(c.get('avg_rating', 0.0)) * 1.5 + math.log1p(c.get('use_count', 0))
 
@@ -64,25 +55,40 @@ def recommend_by_survey(
     candidates: list[RecommendationCandidate],
     top_k: int = 6,
 ) -> list[RecommendationItem]:
-    """문답(서버 목적/선호 카테고리/위험도 제외) 기반 추천."""
+    """문답(서버 목적/선호 카테고리/위험도 제외) 기반 추천.
+
+    운영 목적 문장은 단어 겹침 대신 TF-IDF 유사도로 비교하고,
+    SURVEY_MIN_SIMILARITY보다 낮으면 목적과 관련 없는 Skill로 본다.
+    목적이나 카테고리를 입력했는데 둘 다 맞지 않는 Skill은 결과에서 뺀다.
+    """
     preferred_categories = {s.lower() for s in survey.get('preferred_categories', [])}
-    purpose_tokens = set(_tokenize(survey.get('purpose', '')))
+    purpose = (survey.get('purpose') or '').strip()
     exclude_high_risk = bool(survey.get('exclude_high_risk', False))
 
+    pool = [
+        c for c in candidates
+        if not (exclude_high_risk and c.get('risk_level') == 'high')
+    ]
+    if purpose and pool:
+        query = {'text': purpose, 'tags': purpose}
+        similarities = _similarities(query, pool, TEXT_TO_SKILL_WEIGHTS)
+    else:
+        similarities = [0.0] * len(pool)
+    has_condition = bool(purpose or preferred_categories)
+
     scored: list[RecommendationItem] = []
-    for c in candidates:
-        if exclude_high_risk and c.get('risk_level') == 'high':
-            continue
+    for c, similarity in zip(pool, similarities):
         score = _popularity_score(c)
         reasons: list[str] = []
         if c['category_slug'].lower() in preferred_categories:
             score += 4.0
-            reasons.append(f"선택하신 '{c['category_slug']}' 카테고리 일치")
-        overlap = len(purpose_tokens & _candidate_tokens(c))
-        if overlap:
-            score += overlap * 1.5
-            reasons.append('운영 목적 키워드 연관')
+            reasons.append(f"선택하신 '{CATEGORY_NAMES.get(c['category_slug'], c['category_slug'])}' 카테고리 일치")
+        if similarity >= SURVEY_MIN_SIMILARITY:
+            score += similarity * SURVEY_SIMILARITY_SCALE
+            reasons.append(f'운영 목적과 유사 (유사도 {similarity:.2f})')
         if not reasons:
+            if has_condition:
+                continue  # 입력한 조건과 관련 없는 Skill은 채워 넣지 않는다
             reasons.append('커뮤니티 인기 및 평점 상위 Skill')
         scored.append(
             {
