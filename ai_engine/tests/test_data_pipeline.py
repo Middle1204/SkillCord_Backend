@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 
 from ai_engine.skill_validator import validate_skill
-from data_pipeline.cleaning import deduplicate, estimate_risk, keywords_for, to_skill
+from data_pipeline.cleaning import EXTRA_TAGS, deduplicate, estimate_risk, keywords_for, to_skill
+from data_pipeline.collect_skills import TRANSLATIONS_PATH, to_fixture
 from data_pipeline.extractors import extract_python
 from data_pipeline.sources import SOURCES
 
@@ -36,6 +37,23 @@ class FixtureTests(unittest.TestCase):
             self.assertIn(skill['category'], self.categories)
             self.assertLessEqual(len(skill['name']), 100)
             self.assertTrue(skill['description'])
+
+    def test_설명은_한국어이고_태그는_tags_칸에_있다(self):
+        for skill in self.skills:
+            self.assertRegex(skill['description'], '[가-힣]', skill['name'])
+            self.assertNotIn('\n#', skill['description'], skill['name'])
+            self.assertIsInstance(skill['tags'], list, skill['name'])
+            self.assertTrue(skill['tags'], skill['name'])
+            self.assertTrue(all(isinstance(t, str) and t and not t.startswith('#') for t in skill['tags']))
+
+    def test_모든_skill에_번역_원문이_남아_있다(self):
+        translations = json.loads(TRANSLATIONS_PATH.read_text(encoding='utf-8'))
+        for skill in self.skills:
+            entry = translations.get(skill['source_url'])
+            self.assertIsNotNone(entry, skill['name'])
+            self.assertEqual(entry['name'], skill['name'])
+            self.assertEqual(entry['ko'], skill['description'])
+            self.assertTrue(entry['en'])
 
     def test_지어낸_평점과_사용_횟수가_없다(self):
         for skill in self.skills:
@@ -74,6 +92,25 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(to_skill(self.raw(path='fun/x.py'), self.source))
         self.assertIsNone(to_skill(self.raw(name='eval'), self.source))
         self.assertIsNone(to_skill(self.raw(description='NOT IMPLEMENTED.'), self.source))
+
+    def test_태그는_tags_칸으로_나간다(self):
+        skill = to_skill(self.raw(), self.source)
+        self.assertEqual(skill['tags'], ['강퇴', '멤버'])
+        self.assertEqual(skill['description'], 'Kick a member.')
+        self.assertNotIn('#', skill['description'])
+
+    def test_키워드가_없으면_직접_붙인_태그를_쓴다(self):
+        skill = to_skill(self.raw(name='uptime', description='Gives you bot uptime'), self.source)
+        self.assertEqual(skill['tags'], EXTRA_TAGS['uptime'])
+
+    def test_fixture는_번역이_있으면_한국어_설명을_쓴다(self):
+        skill = to_skill(self.raw(), self.source)
+        translations = {skill['source_url']: {'name': skill['name'], 'en': 'Kick a member.', 'ko': '멤버를 강퇴합니다'}}
+        record = [r for r in to_fixture([skill], translations) if r['model'] == 'skills.skill'][0]
+        self.assertEqual(record['fields']['description'], '멤버를 강퇴합니다')
+        self.assertEqual(record['fields']['tags'], ['강퇴', '멤버'])
+        record = [r for r in to_fixture([skill], {}) if r['model'] == 'skills.skill'][0]
+        self.assertEqual(record['fields']['description'], 'Kick a member.')
 
     def test_같은_이름은_하나만_남긴다(self):
         skill = to_skill(self.raw(), self.source)
