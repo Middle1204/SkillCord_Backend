@@ -9,7 +9,7 @@ def build_recommendation_candidates() -> tuple[dict[int, Skill], list[dict]]:
     """활성 Skill을 review_count와 함께 조회해 추천 엔진 입력 포맷으로 변환합니다."""
     skills_by_id = {
         s.id: s
-        for s in Skill.objects.filter(status=Skill.STATUS_ACTIVE)
+        for s in Skill.objects.filter(status=Skill.STATUS_ACTIVE, is_public=True)
         .select_related('category')
         .annotate(review_count=Count('reviews'))
     }

@@ -5,6 +5,20 @@
 
 ---
 
+## 2026-12-21 (월) — QA 실테스트 피드백 반영 · `Skill.is_public` 공개 검증 도입
+
+### 1. Discord 봇 연결 실테스트 수정 요청 6건 반영 (`dev`)
+- **Privileged Intent 타임아웃 Fallback (`bots/discord_runtime.py`)**: `PrivilegedIntentsRequired`뿐 아니라 `TimeoutError`(Portal Intent 미설정 시 무응답) 발생 시에도 기본 Intent(`12s`)로 자동 재연결하고 Developer Portal 설정 경로 안내 문구 추가
+- **토큰 검증 & 오류 관리 (`bots/serializers.py`)**: `raw_token.strip()`, 점(`.`) 3파트 형식 검증(`validate_bot_token`), 설정 저장 시 이전 `last_error` 초기화
+
+### 2. `Skill.is_public` 공개 여부 및 공개 전 검증 강제 (`skills/`, `recommendations/`, `agents/`)
+- `Skill.is_public` (`BooleanField(default=True)`, `skills/migrations/0002_skill_is_public.py`) 추가
+- 공개(`is_public=True`) 생성·수정 및 `POST /api/skills/<id>/publish/` 시 `check_skill_for_publish` 통과 필수화
+- 비공개 Skill은 공개 목록·추천·타인 상세 조회에서 제외
+- **검증**: `manage.py test` 통과 · `pytest` 통과
+
+---
+
 ## 2026-12-20 (일) — AI PR #5~#7 머지 · View 연결 · GMS 실호출 검증 · Discord 봇 실연동 런타임
 
 ### 4. 실제 Discord 봇 런타임 · 실행기 · 웹 패널 제어 API 구현 (`dev`)

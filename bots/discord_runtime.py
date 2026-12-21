@@ -25,7 +25,7 @@ from agents.models import AgentGenerationLog
 from agents.views import _find_similar_skills
 from ai_engine.contracts import ALLOWED_TOOLS
 from ai_engine.skill_generator import SkillGenerationError, generate_skill
-from ai_engine.skill_validator import validate_skill
+from ai_engine.skill_validator import check_skill_for_publish, validate_skill
 from skills.models import Category, Skill
 
 from .crypto import decrypt_bot_token
@@ -35,7 +35,13 @@ from .models import Bot, BotExecutionLog, BotInstalledSkill
 logger = logging.getLogger(__name__)
 
 RESERVED_COMMANDS = {'skills', 'run', 'create_skill'}
-BOT_START_TIMEOUT_SEC = 15.0
+PRIVILEGED_START_TIMEOUT_SEC = 10.0
+BASIC_START_TIMEOUT_SEC = 12.0
+INTENT_PORTAL_GUIDE = (
+    'Discord Developer Portal(discord.com/developers/applications) → 내 애플리케이션 → '
+    '왼쪽 "봇(Bot)" 메뉴 → 아래쪽 "Privileged Gateway Intents"에서 '
+    'SERVER MEMBERS INTENT와 MESSAGE CONTENT INTENT를 켜고 "변경 사항 저장"을 눌러 주세요.'
+)
 
 
 def _is_authorized_actor(owner_discord_id: str, user: Any, guild: Any) -> bool:
@@ -247,17 +253,36 @@ def _db_save_and_optionally_install_skill(
     if category is None:
         category = Category.objects.create(name='유틸리티', slug='utility')
 
+    steps = draft['steps']
+    required_tools = draft.get('required_tools', [])
+    risk_level = draft.get('risk_level', Skill.RISK_LOW)
+    is_executable = bool(draft.get('is_executable', True))
+    is_public = not install_to_bot
+
+    if is_public:
+        pub = check_skill_for_publish(
+            {'steps': steps, 'required_tools': required_tools, 'risk_level': risk_level}
+        )
+        if not pub['ok']:
+            raise ValueError('; '.join(e['message'] for e in pub['errors']))
+        fixed = pub['fixed_skill']
+        steps = fixed['steps']
+        required_tools = fixed['required_tools']
+        risk_level = fixed['risk_level']
+        is_executable = fixed['is_executable']
+
     skill = Skill.objects.create(
         author=bot.owner,
         category=category,
         name=draft['name'][:100],
         description=draft['description'],
         tags=draft.get('tags', []) if isinstance(draft.get('tags'), list) else [],
-        steps=draft['steps'],
-        required_tools=draft.get('required_tools', []),
-        risk_level=draft.get('risk_level', Skill.RISK_LOW),
+        steps=steps,
+        required_tools=required_tools,
+        risk_level=risk_level,
         source_type=Skill.SOURCE_AI,
-        is_executable=bool(draft.get('is_executable', True)),
+        is_executable=is_executable,
+        is_public=is_public,
     )
 
     cmd_name = sanitize_command_name(skill.name, fallback_id=skill.id)
@@ -662,7 +687,7 @@ class SkillCordBot(discord.Client):
             last_error=(
                 ''
                 if self.uses_privileged_intents
-                else '기본 Intent로 연결됨 (슬래시 커맨드 사용 가능 · @봇 멘션/멤버 조회는 Developer Portal에서 Privileged Intent 활성화 필요)'
+                else f'기본 Intent로 연결됨 (슬래시 커맨드 사용 가능 · @봇 멘션/멤버 조회를 쓰려면 {INTENT_PORTAL_GUIDE})'
             ),
         )
         self.ready_event.set()
@@ -803,7 +828,7 @@ class DiscordBotManager:
     def start_bot(self, bot_id: int) -> dict[str, Any]:
         loop = self._ensure_loop()
         fut = asyncio.run_coroutine_threadsafe(self._start_bot_async(bot_id), loop)
-        return fut.result(timeout=BOT_START_TIMEOUT_SEC + 5)
+        return fut.result(timeout=PRIVILEGED_START_TIMEOUT_SEC + BASIC_START_TIMEOUT_SEC + 5)
 
     async def _start_bot_async(self, bot_id: int) -> dict[str, Any]:
         existing = self._runners.get(bot_id)
@@ -816,6 +841,7 @@ class DiscordBotManager:
             raise ValueError('등록된 Discord Bot Token이 없습니다. 먼저 토큰을 저장해 주세요.')
 
         for privileged in (True, False):
+            attempt_timeout = PRIVILEGED_START_TIMEOUT_SEC if privileged else BASIC_START_TIMEOUT_SEC
             client = SkillCordBot(
                 bot_id=bot_id,
                 owner_discord_id=info['owner_discord_id'],
@@ -827,9 +853,9 @@ class DiscordBotManager:
             self._runners[bot_id] = runner
 
             ready_wait = asyncio.create_task(client.ready_event.wait())
-            done, pending = await asyncio.wait(
+            _, pending = await asyncio.wait(
                 {task, ready_wait},
-                timeout=BOT_START_TIMEOUT_SEC,
+                timeout=attempt_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for p in pending:
@@ -842,11 +868,13 @@ class DiscordBotManager:
             exc = task.exception() if task.done() else TimeoutError('Discord 게이트웨이 연결 시간 초과')
             await self._cleanup_runner(bot_id)
 
-            if isinstance(exc, discord.PrivilegedIntentsRequired) and privileged:
+            if isinstance(exc, (discord.PrivilegedIntentsRequired, TimeoutError)) and privileged:
                 continue
 
             if isinstance(exc, discord.LoginFailure):
-                msg = '유효하지 않은 Discord Bot Token입니다. 토큰을 다시 확인해 주세요.'
+                msg = '유효하지 않은 Discord Bot Token입니다. Discord Developer Portal → 봇(Bot) 탭의 토큰을 다시 확인해 주세요.'
+            elif isinstance(exc, TimeoutError):
+                msg = f'Discord 게이트웨이 연결 시간 초과입니다. {INTENT_PORTAL_GUIDE}'
             else:
                 msg = f'Discord 봇 연결 실패: {exc}'
             await sync_to_async(_db_update_bot_state)(

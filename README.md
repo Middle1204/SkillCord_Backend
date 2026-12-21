@@ -94,6 +94,7 @@ Copy-Item .env.example .env
 .\venv\Scripts\python.exe manage.py migrate
 .\venv\Scripts\python.exe manage.py loaddata skills.json
 # 실시간 Discord 봇 연결 기능 사용 시 중복 게이트웨이 실행 방지를 위해 --noreload 권장
+# ⚠️ 봇을 사용하는 동안에는 백엔드 서버(runserver) 터미널을 켜 두어야 Discord 봇이 온라인으로 유지됩니다.
 .\venv\Scripts\python.exe manage.py runserver --noreload
 ```
 
@@ -114,8 +115,8 @@ Copy-Item .env.example .env
 |---|---|---|---|
 | **Auth** | `POST /api/auth/signup/`, `POST /api/auth/login/`, `POST /api/auth/token/refresh/` | 회원가입, JWT 발급/갱신 | 공개 / Refresh |
 | **Profile** | `GET/PATCH /api/auth/me/`, `GET /api/users/{username}/`, `POST /api/users/{username}/follow/` | 내 프로필, 타인 프로필, 팔로우 토글 | JWT / 공개 |
-| **Bots** | `GET/POST/DELETE /api/bots/me/`, `POST /api/bots/me/start/`, `POST /api/bots/me/stop/`, `POST /api/bots/me/sync-commands/`, `GET /api/bots/me/logs/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/`, `POST /api/bots/me/skills/{id}/execute/` | 내 봇 토큰 암호화 관리, 실시간 Discord 연결/중지·명령어 동기화, 장착 Skill 실실행·이력 조회 | JWT (본인) |
-| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/`, `POST /api/skills/publish-check/` | 카탈로그 조회/필터, 생성/수정/삭제, 공개 전 검증 | 공개 / JWT |
+| **Bots** | `GET/POST/DELETE /api/bots/me/`, `POST /api/bots/me/start/`, `POST /api/bots/me/stop/`, `POST /api/bots/me/sync-commands/`, `GET /api/bots/me/logs/`, `GET/POST /api/bots/me/skills/`, `PATCH/DELETE /api/bots/me/skills/{id}/`, `POST /api/bots/me/skills/{id}/execute/` | 내 봇 토큰 암호화 관리, 실시간 Discord 연결/중지·명령어 동기화, 장착 Skill 실행·이력 조회 | JWT (본인) |
+| **Skills** | `GET /api/categories/`, `GET/POST /api/skills/`, `GET/PUT/DELETE /api/skills/{id}/`, `POST /api/skills/publish-check/`, `POST /api/skills/{id}/publish/` | 카탈로그 조회/필터, 생성/수정/삭제, 공개 전 검증·비공개 Skill 공개 전환 | 공개 / JWT |
 | **Interact** | `POST /api/skills/{id}/like/`, `POST /api/skills/{id}/bookmark/` | Skill 좋아요 · 북마크 토글 | JWT |
 | **Community** | `GET/POST /api/skills/{id}/reviews/`, `GET /api/skills/{id}/review-summary/`, `PUT/DELETE /api/reviews/{id}/`, `POST /api/reviews/{id}/like/`, `GET/POST /api/reviews/{id}/comments/`, `DELETE /api/comments/{id}/` | 별점 리뷰, 리뷰 요약, 좋아요, 댓글 CRUD | 공개 / JWT |
 | **AI & Rec** | `POST /api/agents/generate-skill/`, `GET /api/recommendations/personal/`, `POST /api/recommendations/survey/`, `GET /api/recommendations/hub-search/`, `GET /api/skills/{id}/similar/` | AI Skill 생성(5/min 제한 · 반복 패턴 제안), 개인화·문답·허브 검색·유사 추천 | JWT / 공개 |

@@ -85,3 +85,43 @@ class SkillsApiTests(APITestCase):
                 action_type=UserActivityLog.ACTION_LIKE,
             ).exists()
         )
+
+    def test_private_skill_hidden_from_public_until_published_after_check(self):
+        self.client.force_authenticate(user=self.author)
+        priv_res = self.client.post(
+            '/api/skills/',
+            {
+                'category_id': self.category.id,
+                'name': 'private_role_lookup',
+                'description': '개인 전용 Skill',
+                'is_public': False,
+                'steps': [{'order': 1, 'tool': 'get_roles', 'args': {}}],
+            },
+            format='json',
+        )
+        self.assertEqual(priv_res.status_code, status.HTTP_201_CREATED)
+        priv_id = priv_res.data['id']
+        self.assertFalse(priv_res.data['is_public'])
+
+        # Stranger cannot see private skill in catalog or detail
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.get('/api/skills/').data['count'], 0)
+        self.assertEqual(self.client.get(f'/api/skills/{priv_id}/').status_code, status.HTTP_404_NOT_FOUND)
+
+        # Non-author cannot publish
+        self.assertEqual(self.client.post(f'/api/skills/{priv_id}/publish/', {}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+
+        # Invalid order cannot be published
+        self.client.force_authenticate(user=self.author)
+        Skill.objects.filter(pk=priv_id).update(steps=[{'order': 2, 'tool': 'get_roles', 'args': {}}])
+        bad_pub = self.client.post(f'/api/skills/{priv_id}/publish/', {}, format='json')
+        self.assertEqual(bad_pub.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid order passes publish check and exposes skill publicly
+        Skill.objects.filter(pk=priv_id).update(steps=[{'order': 1, 'tool': 'get_roles', 'args': {}}])
+        ok_pub = self.client.post(f'/api/skills/{priv_id}/publish/', {}, format='json')
+        self.assertEqual(ok_pub.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_pub.data['skill']['is_public'])
+
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.get('/api/skills/').data['count'], 1)

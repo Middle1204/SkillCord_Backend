@@ -35,9 +35,18 @@ class BotsSecurityAndApiTests(APITestCase):
         raw_token = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.SECRET.BOT_TOKEN_VALUE'
         self.client.force_authenticate(user=self.owner)
 
+        # 잘못된 형식 토큰(3파트 아님) 거절
+        bad_res = self.client.post(
+            '/api/bots/me/',
+            {'name': 'MyHelper', 'bot_token': 'not-a-valid-token'},
+            format='json',
+        )
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 앞뒤 공백은 strip() 후 저장
         post_res = self.client.post(
             '/api/bots/me/',
-            {'name': 'MyHelper', 'guild_id': '999999', 'bot_token': raw_token},
+            {'name': 'MyHelper', 'guild_id': '999999', 'bot_token': f'  {raw_token}  '},
             format='json',
         )
         self.assertEqual(post_res.status_code, status.HTTP_201_CREATED)
@@ -48,6 +57,12 @@ class BotsSecurityAndApiTests(APITestCase):
         bot = Bot.objects.get(owner=self.owner)
         self.assertNotEqual(bot.encrypted_bot_token, raw_token)
         self.assertEqual(decrypt_bot_token(bot.encrypted_bot_token), raw_token)
+
+        # 설정 저장 시 이전 last_error 초기화 확인
+        Bot.objects.filter(pk=bot.pk).update(last_error='이전 오류')
+        save_res = self.client.post('/api/bots/me/', {'name': 'MyHelper2'}, format='json')
+        self.assertEqual(save_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(save_res.data['last_error'], '')
 
         get_res = self.client.get('/api/bots/me/')
         self.assertEqual(get_res.status_code, status.HTTP_200_OK)
@@ -149,7 +164,7 @@ class BotsSecurityAndApiTests(APITestCase):
     @patch('bots.views.bot_manager.start_bot')
     def test_bot_lifecycle_execute_and_logs_api(self, mock_start, mock_stop, mock_exec):
         self.client.force_authenticate(user=self.owner)
-        self.client.post('/api/bots/me/', {'name': 'RunBot', 'bot_token': 'tok.123'}, format='json')
+        self.client.post('/api/bots/me/', {'name': 'RunBot', 'bot_token': 'tok.123.abc'}, format='json')
 
         high_skill = Skill.objects.create(
             category=self.category,
@@ -198,3 +213,64 @@ class BotsSecurityAndApiTests(APITestCase):
         stop_res = self.client.post('/api/bots/me/stop/', {}, format='json')
         self.assertEqual(stop_res.status_code, status.HTTP_200_OK)
         mock_stop.assert_called_once()
+
+    def test_privileged_intent_timeout_falls_back_to_basic_intents(self):
+        from bots.discord_runtime import DiscordBotManager
+
+        bot = Bot.objects.create(
+            owner=self.owner,
+            name='FallbackBot',
+            encrypted_bot_token=self._encrypt('aaa.bbb.ccc'),
+        )
+        attempts = []
+
+        class FakeClient:
+            def __init__(self, bot_id, owner_discord_id, target_guild_id, intents):
+                self.privileged = bool(intents.members or intents.message_content)
+                attempts.append(self.privileged)
+                self.ready_event = MagicMock()
+                self.ready_event.is_set.return_value = not self.privileged
+                async def _wait():
+                    if self.privileged:
+                        await __import__('asyncio').sleep(0.05)
+                self.ready_event.wait = _wait
+                self.user = MagicMock(id=123)
+                self.guilds = []
+                self.synced_commands = ['skills']
+                self.uses_privileged_intents = self.privileged
+
+            def is_ready(self):
+                return not self.privileged
+
+            def is_closed(self):
+                return False
+
+            async def start(self, token):
+                await __import__('asyncio').sleep(5)
+
+            async def close(self):
+                pass
+
+        mgr = DiscordBotManager()
+        fake_info = {
+            'id': bot.id,
+            'owner_id': self.owner.id,
+            'owner_username': self.owner.username,
+            'name': 'FallbackBot',
+            'guild_id': '',
+            'owner_discord_id': '',
+            'token': 'aaa.bbb.ccc',
+        }
+        with patch('bots.discord_runtime._db_get_bot_start_info', return_value=fake_info), \
+             patch('bots.discord_runtime._db_update_bot_state'), \
+             patch('bots.discord_runtime.PRIVILEGED_START_TIMEOUT_SEC', 0.05), \
+             patch('bots.discord_runtime.SkillCordBot', FakeClient):
+            status_data = mgr.start_bot(bot.id)
+        self.assertEqual(attempts, [True, False])
+        self.assertTrue(status_data['is_running'])
+        self.assertFalse(status_data['uses_privileged_intents'])
+        mgr.shutdown_all()
+
+    def _encrypt(self, raw: str) -> str:
+        from bots.crypto import encrypt_bot_token
+        return encrypt_bot_token(raw)

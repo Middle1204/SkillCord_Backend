@@ -45,8 +45,15 @@ class SkillListCreateView(generics.ListCreateAPIView):
             )
 
         author = self.request.query_params.get('author', '').strip()
-        if author:
+        mine = self.request.query_params.get('mine', '').strip().lower() == 'true'
+        if mine and self.request.user.is_authenticated:
+            qs = qs.filter(author=self.request.user)
+        elif author:
             qs = qs.filter(author__username=author)
+            if not (self.request.user.is_authenticated and self.request.user.username == author):
+                qs = qs.filter(is_public=True)
+        else:
+            qs = qs.filter(is_public=True)
 
         category = self.request.query_params.get('category', '').strip()
         if category:
@@ -82,8 +89,13 @@ class SkillListCreateView(generics.ListCreateAPIView):
 
 
 class SkillDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Skill.objects.select_related('category', 'author')
     permission_classes = [IsAuthorOrAdminOrReadOnly]
+
+    def get_queryset(self):
+        qs = Skill.objects.select_related('category', 'author')
+        if self.request.user.is_authenticated:
+            return qs.filter(Q(is_public=True) | Q(author=self.request.user))
+        return qs.filter(is_public=True)
 
     def get_serializer_class(self):
         if self.request.method in ('PUT', 'PATCH'):
@@ -158,6 +170,58 @@ def publish_check(request):
     return Response(check_skill_for_publish(skill), status=status.HTTP_200_OK)
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def publish_skill(request, pk: int):
+    """비공개 Skill을 check_skill_for_publish 검증 통과 후 마켓에 공개 전환."""
+    from ai_engine.skill_validator import check_skill_for_publish
+
+    skill = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
+    is_admin = request.user.is_staff or getattr(request.user, 'role', '') == 'admin'
+    if skill.author_id != request.user.id and not is_admin:
+        return Response({'detail': '본인이 작성한 Skill만 공개할 수 있습니다.'}, status=status.HTTP_403_FORBIDDEN)
+
+    pub = check_skill_for_publish(
+        {
+            'steps': skill.steps,
+            'required_tools': skill.required_tools,
+            'risk_level': skill.risk_level,
+        }
+    )
+    if not pub['ok']:
+        return Response(
+            {
+                'detail': '공개 전 보안·형식 검증을 통과하지 못했습니다.',
+                'errors': pub['errors'],
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    fixed = pub['fixed_skill']
+    skill.steps = fixed['steps']
+    skill.required_tools = fixed['required_tools']
+    skill.risk_level = fixed['risk_level']
+    skill.is_executable = fixed['is_executable']
+    skill.is_public = True
+    skill.save(
+        update_fields=[
+            'steps',
+            'required_tools',
+            'risk_level',
+            'is_executable',
+            'is_public',
+            'updated_at',
+        ]
+    )
+    return Response(
+        {
+            'skill': SkillDetailSerializer(skill, context={'request': request}).data,
+            'warnings': pub['warnings'],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def review_summary(request, pk: int):
@@ -167,6 +231,8 @@ def review_summary(request, pk: int):
     from ai_engine.review_summarizer import summarize_reviews
 
     skill = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
+    if not skill.is_public and (not request.user.is_authenticated or skill.author_id != request.user.id):
+        return Response({'detail': '찾을 수 없는 Skill입니다.'}, status=status.HTTP_404_NOT_FOUND)
     reviews = list(skill.reviews.order_by('-created_at').values('rating', 'title', 'content')[:30])
     return Response(
         summarize_reviews(
