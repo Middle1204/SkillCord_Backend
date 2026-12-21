@@ -35,6 +35,15 @@ MIN_SIMILARITY = 0.2  # 이보다 낮으면 후보에서 뺌
 SIMILAR_FOUND_THRESHOLD = 0.5  # 이 이상이면 "비슷한 Skill이 이미 있어요"
 BAYESIAN_REVIEW_COUNT = 5  # 베이지안 평균의 C
 
+# 추천 이유에 보여줄 카테고리 이름 (skills.json Category와 같은 이름)
+CATEGORY_NAMES = {
+    'moderation': '모더레이션',
+    'utility': '유틸리티',
+    'welcome': '웰컴 · 온보딩',
+    'alert': '알림 · 공지',
+    'analytics': '통계 · 분석',
+}
+
 
 def _tokenize(text: str) -> list[str]:
     return re.findall(r'[0-9a-zA-Z가-힣_]+', text.lower())
@@ -218,7 +227,7 @@ def recommend_personal(
         pop = _popularity_score(c)
         score = cat_score * 0.6 + pop
         reason = (
-            f"최근 관심/활동이 많은 '{c['category_slug']}' 분야 추천"
+            f"최근 관심/활동이 많은 '{CATEGORY_NAMES.get(c['category_slug'], c['category_slug'])}' 분야 추천"
             if cat_score > 0
             else '내 봇에 아직 없는 인기 검증 Skill'
         )
@@ -304,14 +313,26 @@ PATTERN_MIN_COUNT = 3  # 횟수
 PATTERN_MESSAGE = '자주 만드는 작업이에요. Skill로 저장해 둘까요?'
 
 
-def _as_datetime(value):
-    from datetime import datetime
+def _as_datetime(value, like=None):
+    """datetime 또는 ISO 문자열을 datetime으로 바꾼다.
 
-    if isinstance(value, datetime):
-        return value
+    like(기준 시각)와 시간대 정보 유무가 다르면 UTC로 맞춰 비교할 수 있게 한다.
+    """
+    from datetime import datetime, timezone
+
     if isinstance(value, str):
-        return datetime.fromisoformat(value.replace('Z', '+00:00'))
-    return None
+        try:
+            value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if like is not None:
+        if like.tzinfo is not None and value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        elif like.tzinfo is None and value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def detect_repeated_patterns(
@@ -340,7 +361,7 @@ def detect_repeated_patterns(
     for log in generation_logs:
         if log.get('status', 'success') != 'success' or log.get('generated_skill_id'):
             continue
-        created_at = _as_datetime(log.get('created_at'))
+        created_at = _as_datetime(log.get('created_at'), like=since)
         sequence = tuple(log.get('tool_sequence') or [])
         if not sequence or created_at is None or created_at < since:
             continue

@@ -9,6 +9,7 @@
 """
 
 import re
+from datetime import datetime
 
 from .contracts import (
     ALLOWED_TOOL_NAMES,
@@ -25,6 +26,24 @@ ERROR_EMPTY_STEPS = 'EMPTY_STEPS'
 ERROR_UNKNOWN_TOOL = 'UNKNOWN_TOOL'
 ERROR_INVALID_ARGS = 'INVALID_ARGS'
 ERROR_INVALID_ORDER = 'INVALID_ORDER'  # 공개 검증 규칙 1 (order가 1부터 빠짐없이)
+ERROR_TOO_MANY_STEPS = 'TOO_MANY_STEPS'
+
+# 한 Skill에 넣을 수 있는 단계 수 (승인 단계 제외). 「Agent 흐름·에러 처리」의 요청당 최대 10번 호출
+MAX_STEPS = 10
+
+# 멤버 목록을 만들어 다음 단계로 넘기는 Tool (실행기가 ctx['members']에 담는다)
+MEMBER_SOURCE_TOOLS = {'get_members', 'get_member_by_id', 'get_members_by_role', 'filter_members_by_join_date'}
+# 멤버를 대상으로 동작하는 Tool. user_id를 비우면 앞 단계의 멤버 목록이 대상이 된다
+MEMBER_TARGET_TOOLS = {'assign_role', 'remove_role', 'kick_member', 'ban_member'}
+DATE_FORMAT = '%Y-%m-%d'  # 실행기(_parse_date)와 같은 형식
+MAX_MEMBER_LIMIT = 500  # 실행기 get_members가 가져오는 최대 인원
+# 앞 단계의 멤버 목록을 새 목록으로 바꾸는 Tool (filter_members_by_join_date는 앞 목록을 좁힌다)
+MEMBER_REPLACE_TOOLS = {'get_members', 'get_member_by_id', 'get_members_by_role'}
+_ACTION_NAMES = {'kick_member': '강퇴', 'ban_member': '차단', 'remove_role': '역할 제거'}
+
+# 장착할 때 실제 값으로 바꿔 넣는 자리표시 글 (실행기 PLACEHOLDER_VALUES와 같은 값)
+PLACEHOLDER_VALUES = {'대상역할', '대상멤버ID', '대상채널ID'}
+_TEMPLATE_VAR = re.compile(r'\{[^{}\n]{1,30}\}')  # content 안의 {멤버 수} 같은 변수 표기
 
 # 대상 인자: 비워 두면 바로 앞 단계 결과 전체가 대상이 된다 (「형식·검증 규칙」 ①)
 TARGET_ARGS = {'user_id'}
@@ -105,7 +124,36 @@ def check_args(tool_name: str, args: dict, has_previous_step: bool) -> list[str]
             continue
         if name in TARGET_ARGS and has_previous_step:
             continue
+        if name in TARGET_ARGS:
+            problems.append(
+                f'{tool_name}의 대상({name})이 없습니다. {name}를 넣거나 앞 단계에서 멤버를 먼저 조회해야 합니다.'
+            )
+            continue
         problems.append(f'{tool_name}에 필요한 {name} 인자가 없습니다.')
+    for name, value in args.items():
+        if name.endswith('_id') and isinstance(value, str) and value.strip():
+            text = value.strip()
+            if not (text.isdigit() or text in PLACEHOLDER_VALUES):
+                hint = ' 비우면 명령을 실행한 채널로 보냅니다.' if name == 'channel_id' else ''
+                problems.append(f'{tool_name}의 {name}에는 숫자 ID만 넣거나 비워 두어야 합니다 (지금: {text}).{hint}')
+    content = args.get('content')
+    if isinstance(content, str) and _TEMPLATE_VAR.search(content):
+        problems.append(
+            f'{tool_name}의 content에 {_TEMPLATE_VAR.search(content).group(0)} 같은 변수는 쓸 수 없습니다. '
+            '조회 결과는 summary: true로 붙이세요.'
+        )
+    if tool_name == 'get_members' and 'limit' in args and _type_ok(args['limit'], 'integer'):
+        if not 1 <= args['limit'] <= MAX_MEMBER_LIMIT:
+            problems.append(f'get_members의 limit은 1~{MAX_MEMBER_LIMIT} 사이여야 합니다 (지금: {args["limit"]}).')
+    if tool_name == 'filter_members_by_join_date':
+        dates = {key: args.get(key) for key in ('before', 'after') if args.get(key) not in ('', None)}
+        if not dates:
+            problems.append(f'{tool_name}에는 before나 after 날짜가 하나 이상 필요합니다.')
+        for key, value in dates.items():
+            try:
+                datetime.strptime(str(value).strip(), DATE_FORMAT)
+            except ValueError:
+                problems.append(f'{tool_name}의 {key} 날짜는 2026-01-31 형식으로 써야 합니다.')
     return problems
 
 
@@ -117,8 +165,22 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
     if not isinstance(steps, list) or not steps:
         return [(ERROR_EMPTY_STEPS, 'steps는 최소 1개 이상의 작업 단계를 포함하는 리스트여야 합니다.')]
 
+    work_steps = [s for s in steps if not (isinstance(s, dict) and s.get('tool') == APPROVAL_TOOL)]
+    if len(work_steps) > MAX_STEPS:
+        return [(ERROR_TOO_MANY_STEPS, f'작업 단계는 최대 {MAX_STEPS}개까지 만들 수 있습니다 (지금 {len(work_steps)}개).')]
+
     errors: list[tuple[str, str]] = []
-    for idx, step in enumerate(steps, start=1):
+    # 앞 단계까지의 멤버 목록 상태: None(없음) / 'all'(서버 전체) / 'narrowed'(조건으로 좁힘)
+    member_source = None
+    used_since_source = False  # 마지막으로 고른 멤버 목록을 대상 Tool이 이미 썼는지
+    # 실행기는 order 순으로 실행하므로 같은 순서로 본다 (order가 없으면 원래 위치 순서)
+    ordered = sorted(
+        enumerate(steps, start=1),
+        key=lambda pair: pair[1]['order']
+        if isinstance(pair[1], dict) and isinstance(pair[1].get('order'), int) and not isinstance(pair[1].get('order'), bool)
+        else 10**6 + pair[0],
+    )
+    for idx, step in ordered:
         if not isinstance(step, dict):
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step은 객체(dict)여야 합니다.'))
             continue
@@ -132,8 +194,30 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
         if not isinstance(args, dict):
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step의 args는 객체(dict)여야 합니다.'))
             continue
-        for problem in check_args(tool_name, args, has_previous_step=idx > 1):
+        for problem in check_args(tool_name, args, has_previous_step=member_source is not None):
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step: {problem}'))
+
+        if tool_name in MEMBER_TARGET_TOOLS and args.get('user_id') in ('', None):
+            if member_source == 'all' and tool_name in HIGH_RISK_TOOLS:
+                errors.append((
+                    ERROR_INVALID_ARGS,
+                    f'{idx}번째 step: 서버 전체 멤버를 대상으로 {_ACTION_NAMES[tool_name]}할 수 없습니다. '
+                    '역할(get_members_by_role)이나 가입일(filter_members_by_join_date)로 대상을 좁혀 주세요.',
+                ))
+        if tool_name in MEMBER_REPLACE_TOOLS and member_source is not None and not used_since_source:
+            errors.append((
+                ERROR_INVALID_ARGS,
+                f'{idx}번째 step: {tool_name}이 앞 단계에서 고른 멤버 목록을 덮어씁니다. '
+                '조건을 더하려면 filter_members_by_join_date를 쓰거나, 필요 없는 조회 단계를 빼 주세요.',
+            ))
+        if tool_name in MEMBER_TARGET_TOOLS:
+            used_since_source = True
+        if tool_name in MEMBER_SOURCE_TOOLS:
+            if tool_name == 'filter_members_by_join_date':
+                member_source = 'narrowed'
+            else:
+                member_source = 'all' if tool_name == 'get_members' else 'narrowed'
+                used_since_source = False
     return errors
 
 
@@ -211,9 +295,23 @@ def find_hardcoded_ids(steps: list[dict]) -> list[dict]:
     return found
 
 
+def find_placeholders(steps: list[dict]) -> list[dict]:
+    """'대상역할' 같은 자리표시 값을 찾는다. [{'order': 1, 'arg': 'role_name', 'value': '대상역할'}]"""
+    found: list[dict] = []
+    for idx, step in enumerate(steps if isinstance(steps, list) else [], start=1):
+        if not isinstance(step, dict) or not isinstance(step.get('args'), dict):
+            continue
+        order = step.get('order') if isinstance(step.get('order'), int) else idx
+        for arg, value in step['args'].items():
+            if isinstance(value, str) and value.strip() in PLACEHOLDER_VALUES:
+                found.append({'order': order, 'arg': arg, 'value': value.strip()})
+    return found
+
+
 # 공개 전 검증 경고 코드 (「형식·검증 규칙」 ④)
 WARNING_REQUIRED_TOOLS_FIXED = 'REQUIRED_TOOLS_FIXED'  # 규칙 4
 WARNING_RISK_ADJUSTED = 'RISK_ADJUSTED'                # 규칙 5·6
+WARNING_PLACEHOLDER = 'NEEDS_SETUP'                    # 장착할 때 채워야 하는 자리표시 값
 
 
 def check_skill_for_publish(skill: dict) -> dict:
@@ -251,10 +349,22 @@ def check_skill_for_publish(skill: dict) -> dict:
             'code': WARNING_REQUIRED_TOOLS_FIXED,
             'message': '사용하는 기능 목록을 실제 단계에 맞게 고쳤어요.',
         })
-    if len(fixed_steps) != len(steps) or skill.get('risk_level') != risk_level:
+    if len(fixed_steps) != len(steps):
         warnings.append({
             'code': WARNING_RISK_ADJUSTED,
-            'message': '위험한 작업이 있어 위험도와 승인 단계를 맞게 고쳤어요.',
+            'message': '위험한 작업 앞에 승인 단계를 넣고 위험도를 맞게 고쳤어요.',
+        })
+    elif skill.get('risk_level') != risk_level:
+        warnings.append({
+            'code': WARNING_RISK_ADJUSTED,
+            'message': '위험도를 실제 단계에 맞게 고쳤어요.',
+        })
+    placeholders = find_placeholders(fixed_steps)
+    if placeholders:
+        warnings.append({
+            'code': WARNING_PLACEHOLDER,
+            'message': '장착할 때 실제 값으로 설정해야 하는 항목이 있어요.',
+            'items': placeholders,
         })
     hardcoded = find_hardcoded_ids(fixed_steps)
     if hardcoded:
