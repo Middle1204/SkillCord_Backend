@@ -114,6 +114,43 @@ TOOL_STEPS = {
     ('phenom4n4n/phen-cogs', 'role_members'): [_step('get_members_by_role', role_name='대상역할')],
     ('phenom4n4n/phen-cogs', 'role_add'): [_step('assign_role', **_MEMBER, role_name='대상역할')],
     ('phenom4n4n/phen-cogs', 'role_remove'): _approved('remove_role', **_MEMBER, role_name='대상역할'),
+    # 12/21 추가: 역할 멤버 수 보기, 서버 멤버 수 보기, 모든 멤버에게 역할 부여
+    ('botlabs-gg/yagpdb', 'roleinfo'): [
+        _step('get_members_by_role', role_name='대상역할'),
+        _step('send_channel_message', summary=True),
+    ],
+    ('TrustyJAID/Trusty-cogs', 'nummembers'): [
+        _step('get_members', limit=500),
+        _step('send_channel_message', summary=True),
+    ],
+    ('phenom4n4n/phen-cogs', 'role_all'): [
+        _step('get_members', limit=500),
+        _step('assign_role', role_name='대상역할'),
+    ],
+}
+
+# 키워드 규칙에 걸리지 않는 명령어에 직접 붙인 검색용 태그 (12/21, 태그 없는 20건)
+EXTRA_TAGS = {
+    'reputation_take': ['평판', '점수'],
+    'rolemenu_update': ['역할', '메뉴', '설정'],
+    'rolemenu_complete': ['역할', '메뉴'],
+    'report_system_cancel_report': ['신고', '취소'],
+    'report_system_custom_report': ['신고'],
+    'ghostping_v1': ['고스트핑', '멘션', '감지'],
+    'ghostping_v2': ['고스트핑', '멘션', '감지'],
+    'preview': ['색상', '변환'],
+    'send': ['임베드', '메시지', '전송'],
+    'world_clock': ['시간', '세계시계'],
+    'help_forum_close': ['도움', '포럼', '닫기'],
+    'defcon_status': ['비상모드', '서버', '상태'],
+    'modpings_on': ['운영진', '호출'],
+    'talentpool_append_reason': ['후보', '추천'],
+    'automod': ['자동관리', '설정'],
+    'uptime': ['봇', '가동시간'],
+    'tinyurl': ['링크', '단축'],
+    'wiki': ['위키', '검색'],
+    'cmd_csv': ['통계', '명령어', '내보내기'],
+    'pm': ['DM', '메시지'],
 }
 
 
@@ -172,11 +209,12 @@ def to_skill(raw: dict, source: dict) -> dict | None:
 
     steps = [{'order': i, **s} for i, s in enumerate(TOOL_STEPS.get((source['repo'], name), []), start=1)]
     tools = list(dict.fromkeys(s['tool'] for s in steps))
-    tags = keywords_for(name, description)
+    tags = keywords_for(name, description) or EXTRA_TAGS.get(name, [])
     return {
         'name': name,
         'original': description,
-        'description': description + ('\n' + ' '.join(f'#{t}' for t in tags) if tags else ''),
+        'description': description,
+        'tags': tags,
         'category_slug': category,
         'steps': steps,
         'required_tools': tools,

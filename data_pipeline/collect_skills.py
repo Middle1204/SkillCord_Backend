@@ -22,6 +22,8 @@ from data_pipeline.sources import SOURCES  # noqa: E402
 
 CACHE_DIR = ROOT / 'data_pipeline' / '.cache'
 OUTPUT_PATH = ROOT / 'skills' / 'fixtures' / 'skills.json'
+# 원문(영어) 설명의 한국어 번역. source_url → {'name', 'en', 'ko'}
+TRANSLATIONS_PATH = ROOT / 'data_pipeline' / 'translations_ko.json'
 COLLECTED_AT = '2026-12-15T00:00:00Z'
 MIN_SKILLS = 500
 MAX_URL_LENGTH = 200  # Skill.source_url(URLField) 길이 제한
@@ -61,7 +63,15 @@ def collect() -> list[dict]:
     return [s for s in deduplicate(skills) if len(s['source_url']) <= MAX_URL_LENGTH]
 
 
-def to_fixture(skills: list[dict]) -> list[dict]:
+def load_translations() -> dict:
+    if not TRANSLATIONS_PATH.exists():
+        return {}
+    return json.loads(TRANSLATIONS_PATH.read_text(encoding='utf-8'))
+
+
+def to_fixture(skills: list[dict], translations: dict | None = None) -> list[dict]:
+    """설명은 번역이 있으면 한국어, 없으면 원문(영어)을 쓴다. 태그는 tags 칸에 넣는다."""
+    translations = load_translations() if translations is None else translations
     category_pk = {slug: pk for pk, _, slug, _ in CATEGORIES}
     records = [
         {'model': 'skills.category', 'pk': pk, 'fields': {'name': name, 'slug': slug, 'description': desc}}
@@ -84,7 +94,8 @@ def to_fixture(skills: list[dict]) -> list[dict]:
                     'author': None,
                     'category': category_pk[skill['category_slug']],
                     'name': skill['name'],
-                    'description': skill['description'],
+                    'description': translations.get(skill['source_url'], {}).get('ko') or skill['description'],
+                    'tags': skill['tags'],
                     'steps': skill['steps'],
                     'required_tools': skill['required_tools'],
                     'risk_level': risk,
@@ -118,6 +129,9 @@ def main() -> None:
     print(f'\n총 {len(skills)}건 → {args.output}')
     print('카테고리:', dict(Counter(s['category_slug'] for s in skills)))
     print('실행 가능:', sum(bool(s['steps']) for s in skills))
+    missing = [s['name'] for s in skills if s['source_url'] not in load_translations()]
+    if missing:
+        print(f'번역 없음 {len(missing)}건 (원문 설명 사용):', ', '.join(missing[:10]))
 
 
 if __name__ == '__main__':

@@ -93,7 +93,7 @@ class SafetyRuleTests(unittest.TestCase):
         with open('skills/fixtures/skills.json', encoding='utf-8') as f:
             data = json.load(f)
         executable = [x['fields'] for x in data if x['model'] == 'skills.skill' and x['fields']['steps']]
-        self.assertEqual(len(executable), 12)
+        self.assertEqual(len(executable), 15)  # 12/21 데이터 브랜치에서 3개 추가 (roleinfo, nummembers, role_all)
         for skill in executable:
             self.assertTrue(validate_skill({'steps': skill['steps']}).is_valid, skill['name'])
 
