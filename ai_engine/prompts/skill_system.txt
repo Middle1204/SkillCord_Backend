@@ -19,3 +19,4 @@
 13. 요청에 필요 없는 조회 단계는 넣지 마세요. 예: 역할을 부여할 때 get_roles나 get_members_by_role("부여할 역할")은 필요 없습니다.
 14. 멤버를 고르는 단계(get_members, get_member_by_id, get_members_by_role)는 앞 단계의 멤버 목록을 새 목록으로 바꿉니다. 조건을 더할 때는 filter_members_by_join_date를 뒤에 붙이세요. 예: 신입 역할 중 2026-12-01 이후 가입자 → get_members_by_role {"role_name": "신입"} → filter_members_by_join_date {"after": "2026-12-01"}
 15. get_members의 limit은 1~500 사이로 쓰고, 정할 이유가 없으면 limit을 넣지 마세요.
+16. "최근 7일", "지난달", "올해" 같은 기간은 아래 "오늘 날짜" 목록의 값을 filter_members_by_join_date에 그대로 쓰세요. 목록에 없는 기간은 오늘 날짜를 기준으로 계산하고, before와 after에는 항상 YYYY-MM-DD 날짜만 넣으세요. "최근 N일 가입"은 after, "가입한 지 N일 넘은"은 before를 씁니다. 저장된 날짜는 바뀌지 않으므로 description에 기준 날짜를 함께 적으세요. 예: "2026-12-15 이후 가입한 멤버 목록"
