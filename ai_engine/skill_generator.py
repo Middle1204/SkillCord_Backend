@@ -5,6 +5,7 @@ API Key가 미설정된 개발 초기에는 프론트/백엔드 연동을 위한
 
 import json
 import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -66,6 +67,36 @@ def _load_system_prompt() -> str:
     return (
         'You generate declarative Discord bot Skills as JSON using only the allowed tools.'
     )
+
+
+KST = timezone(timedelta(hours=9))
+_WEEKDAYS = '월화수목금토일'
+
+
+def korea_today(now: Optional[datetime] = None) -> date:
+    """한국 시간 기준 오늘 날짜. now는 시간대가 있는 시각이어야 한다."""
+    return (now or datetime.now(KST)).astimezone(KST).date()
+
+
+def build_date_context(today: date) -> str:
+    """프롬프트에 넣는 오늘 날짜와 자주 쓰는 기간 값.
+
+    LLM은 오늘 날짜를 모르고 날짜 계산도 자주 틀리므로, 계산이 끝난 값을 그대로 준다.
+    after는 그 날짜부터, before는 그 날짜 전까지다 (실행기 filter_members_by_join_date 기준).
+    """
+    month_start = today.replace(day=1)
+    last_month_start = (month_start - timedelta(days=1)).replace(day=1)
+    periods = [
+        ('오늘', f'after={today}'),
+        ('최근 7일', f'after={today - timedelta(days=7)}'),
+        ('최근 30일', f'after={today - timedelta(days=30)}'),
+        ('이번 주', f'after={today - timedelta(days=today.weekday())}'),
+        ('이번 달', f'after={month_start}'),
+        ('지난달', f'after={last_month_start}, before={month_start}'),
+        ('올해', f'after={today.replace(month=1, day=1)}'),
+    ]
+    lines = '\n'.join(f'- {name}: {value}' for name, value in periods)
+    return f'오늘 날짜: {today} ({_WEEKDAYS[today.weekday()]}요일, 한국 시간)\n{lines}'
 
 
 def _fallback_draft(user_prompt: str) -> SkillDraft:
@@ -197,10 +228,12 @@ def generate_skill(
     base_url: Optional[str] = None,
     model: str = 'gpt-4o-mini',
     similar_skills: Optional[list[dict]] = None,
+    today: Optional[date] = None,
 ) -> SkillDraft:
     """자연어 요청을 분석해 선언형 Skill 초안을 생성합니다.
 
     similar_skills: 비슷한 Skill(name, description, steps) 목록. 주면 프롬프트 참고용으로 넣는다.
+    today: "최근 7일" 같은 표현의 기준 날짜. 안 주면 한국 시간 기준 오늘.
     실패하면 SkillGenerationError를 던진다
     (code: PARSE_FAILED / EMPTY_STEPS / LLM_CALL_FAILED / LLM_AUTH_REQUIRED / UNSUPPORTED_REQUEST).
     """
@@ -214,7 +247,7 @@ def generate_skill(
     messages = [
         {
             'role': 'system',
-            'content': f'{system_prompt}\n\nAllowed Tools:\n{tools_text}'
+            'content': f'{system_prompt}\n\n{build_date_context(today or korea_today())}\n\nAllowed Tools:\n{tools_text}'
             + _similar_skills_text(similar_skills),
         },
         {'role': 'user', 'content': user_prompt},
