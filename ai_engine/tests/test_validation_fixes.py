@@ -294,6 +294,33 @@ class LiveTestRound2Tests(unittest.TestCase):
         ]
         self.assertEqual(find_step_errors(steps), [])
 
+    def test_second_list_after_summary_is_allowed(self):
+        steps = [_step(1, 'get_members_by_role', role_name='신입'), _step(2, 'send_channel_message', summary=True),
+                 _step(3, 'get_members_by_role', role_name='인증'), _step(4, 'send_channel_message', summary=True)]
+        self.assertEqual(find_step_errors(steps), [])
+
+    def test_kick_after_narrowed_list_is_replaced_is_rejected(self):
+        # 12월 가입한 신입만 고른 뒤 요약하고 다시 조회하면 신입 전체가 강퇴 대상이 된다
+        steps = [_step(1, 'get_members_by_role', role_name='신입'),
+                 _step(2, 'filter_members_by_join_date', after='2026-12-01'),
+                 _step(3, 'send_channel_message', summary=True),
+                 _step(4, 'get_members_by_role', role_name='신입'), _step(5, 'kick_member')]
+        errors = find_step_errors(steps)
+        self.assertEqual(_codes(errors), [ERROR_INVALID_ARGS])
+        self.assertIn('5번째 step', errors[0][1])
+        self.assertIn('사라졌습니다', errors[0][1])
+
+    def test_lost_condition_is_remembered_after_more_lookups(self):
+        steps = [_step(1, 'get_members_by_role', role_name='신입'), _step(2, 'send_channel_message', summary=True),
+                 _step(3, 'get_members'), _step(4, 'send_channel_message', summary=True),
+                 _step(5, 'get_members_by_role', role_name='인증'), _step(6, 'kick_member')]
+        self.assertEqual(_codes(find_step_errors(steps)), [ERROR_INVALID_ARGS])
+
+    def test_explicit_user_id_is_allowed_after_replaced_list(self):
+        steps = [_step(1, 'get_members_by_role', role_name='신입'), _step(2, 'send_channel_message', summary=True),
+                 _step(3, 'get_members_by_role', role_name='인증'), _step(4, 'kick_member', user_id='123456789012345678')]
+        self.assertEqual(find_step_errors(steps), [])
+
     def test_get_members_limit_range(self):
         for limit in (0, -1, 501):
             self.assertEqual(_codes(find_step_errors([_step(1, 'get_members', limit=limit)])), [ERROR_INVALID_ARGS], limit)
