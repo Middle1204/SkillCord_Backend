@@ -4,7 +4,10 @@ import json
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 from ai_engine.contracts import ALLOWED_TOOLS
 from ai_engine.recommender import detect_repeated_patterns, recommend_personal
@@ -90,7 +93,7 @@ class SafetyRuleTests(unittest.TestCase):
         self.assertEqual(find_step_errors([_step(1, 'filter_members_by_join_date', after='2026-12-01')]), [])
 
     def test_fixture_executable_skills_still_valid(self):
-        with open('skills/fixtures/skills.json', encoding='utf-8') as f:
+        with open(BACKEND_ROOT / 'skills/fixtures/skills.json', encoding='utf-8') as f:
             data = json.load(f)
         executable = [x['fields'] for x in data if x['model'] == 'skills.skill' and x['fields']['steps']]
         self.assertEqual(len(executable), 15)  # 12/21 데이터 브랜치에서 3개 추가 (roleinfo, nummembers, role_all)
@@ -254,7 +257,7 @@ class LiveTestFollowUpTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'EMPTY_STEPS')
 
     def test_prompt_has_new_rules(self):
-        with open('ai_engine/prompts/skill_system.txt', encoding='utf-8') as f:
+        with open(BACKEND_ROOT / 'ai_engine/prompts/skill_system.txt', encoding='utf-8') as f:
             prompt = f.read()
         for phrase in ('"승인이 필요하다"는 이유로', 'channel_id는 비워 두세요', '중괄호 변수', '"모든 멤버"'):
             self.assertIn(phrase, prompt)
@@ -282,6 +285,15 @@ class LiveTestRound2Tests(unittest.TestCase):
                  _step(3, 'get_members_by_role', role_name='C'), _step(4, 'assign_role', role_name='D')]
         self.assertEqual(find_step_errors(steps), [])
 
+    def test_new_member_list_after_summary_message_is_allowed(self):
+        steps = [
+            _step(1, 'get_members', limit=10),
+            _step(2, 'send_channel_message', summary=True),
+            _step(3, 'get_members_by_role', role_name='신입'),
+            _step(4, 'assign_role', role_name='인증'),
+        ]
+        self.assertEqual(find_step_errors(steps), [])
+
     def test_get_members_limit_range(self):
         for limit in (0, -1, 501):
             self.assertEqual(_codes(find_step_errors([_step(1, 'get_members', limit=limit)])), [ERROR_INVALID_ARGS], limit)
@@ -289,7 +301,7 @@ class LiveTestRound2Tests(unittest.TestCase):
             self.assertEqual(find_step_errors([_step(1, 'get_members', limit=limit)]), [], limit)
 
     def test_prompt_allows_ban_with_join_date(self):
-        with open('ai_engine/prompts/skill_system.txt', encoding='utf-8') as f:
+        with open(BACKEND_ROOT / 'ai_engine/prompts/skill_system.txt', encoding='utf-8') as f:
             prompt = f.read()
         self.assertIn('역할이나 가입일 조건이 있으면 정상 요청입니다', prompt)
         self.assertIn('앞 단계의 멤버 목록을 새 목록으로 바꿉니다', prompt)

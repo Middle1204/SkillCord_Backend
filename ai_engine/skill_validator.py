@@ -212,6 +212,8 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
             ))
         if tool_name in MEMBER_TARGET_TOOLS:
             used_since_source = True
+        elif tool_name == 'send_channel_message' and args.get('summary'):
+            used_since_source = True
         if tool_name in MEMBER_SOURCE_TOOLS:
             if tool_name == 'filter_members_by_join_date':
                 member_source = 'narrowed'

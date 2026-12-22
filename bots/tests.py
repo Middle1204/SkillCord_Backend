@@ -295,6 +295,38 @@ class BotsSecurityAndApiTests(APITestCase):
         tree_names = [cmd.name for cmd in client.tree.get_commands()]
         self.assertIn('my_role_cmd', tree_names)
 
+    def test_filter_members_by_join_date_kst_inclusive_after(self):
+        from datetime import datetime, timedelta, timezone
+
+        kst = timezone(timedelta(hours=9))
+        # 2026-12-15 00:00 KST (= 2026-12-14 15:00 UTC) -> after=2026-12-15 포함
+        m_exact_kst = MagicMock(display_name='ExactKST', joined_at=datetime(2026, 12, 15, 0, 0, tzinfo=kst))
+        # 2026-12-14 23:59 KST -> 제외
+        m_before_kst = MagicMock(display_name='BeforeKST', joined_at=datetime(2026, 12, 14, 23, 59, tzinfo=kst))
+        # 2026-12-16 00:00 KST -> before=2026-12-16 제외
+        m_end_kst = MagicMock(display_name='EndKST', joined_at=datetime(2026, 12, 16, 0, 0, tzinfo=kst))
+
+        guild = MagicMock()
+        guild.members = [m_exact_kst, m_before_kst, m_end_kst]
+        channel = MagicMock()
+        channel.name = '일반'
+        channel.send = AsyncMock()
+
+        res = async_to_sync(execute_skill_steps)(
+            guild=guild,
+            channel=channel,
+            steps=[
+                {'order': 1, 'tool': 'get_members', 'args': {'limit': 10}},
+                {'order': 2, 'tool': 'filter_members_by_join_date', 'args': {'after': '2026-12-15', 'before': '2026-12-16'}},
+                {'order': 3, 'tool': 'send_channel_message', 'args': {'summary': True}},
+            ],
+        )
+        self.assertEqual(res.status, 'success')
+        sent_text = channel.send.await_args.args[0]
+        self.assertIn('ExactKST', sent_text)
+        self.assertNotIn('BeforeKST', sent_text)
+        self.assertNotIn('EndKST', sent_text)
+
     def _encrypt(self, raw: str) -> str:
         from bots.crypto import encrypt_bot_token
         return encrypt_bot_token(raw)

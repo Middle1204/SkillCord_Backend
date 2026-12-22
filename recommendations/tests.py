@@ -92,3 +92,45 @@ class RecommendationsApiTests(APITestCase):
         self.assertEqual(similar.status_code, status.HTTP_200_OK)
         similar_ids = [item['skill']['id'] for item in similar.data]
         self.assertNotIn(self.warn.id, similar_ids)
+
+    def test_personal_uses_private_interest_and_execution_logs_and_excludes_authored(self):
+        from bots.models import BotExecutionLog
+
+        private_kick = Skill.objects.create(
+            author=self.user,
+            category=self.mod,
+            name='my_private_kick',
+            description='비활성 멤버 강퇴',
+            tags=['강퇴', '비활성'],
+            steps=[{'order': 1, 'tool': 'get_members_by_role', 'args': {'role_name': '신입'}}],
+            required_tools=['get_members_by_role'],
+            risk_level=Skill.RISK_LOW,
+            is_public=False,
+        )
+        authored_public = Skill.objects.create(
+            author=self.user,
+            category=self.mod,
+            name='my_public_kick_tool',
+            description='내가 만든 공개 강퇴 도구',
+            tags=['강퇴'],
+            steps=[{'order': 1, 'tool': 'get_roles', 'args': {}}],
+            required_tools=['get_roles'],
+            risk_level=Skill.RISK_LOW,
+            is_public=True,
+        )
+        bot = Bot.objects.create(owner=self.user, name='ExecBot')
+        BotExecutionLog.objects.create(
+            bot=bot,
+            skill=private_kick,
+            skill_name=private_kick.name,
+            status=BotExecutionLog.STATUS_SUCCESS,
+        )
+
+        self.client.force_authenticate(user=self.user)
+        res = self.client.get('/api/recommendations/personal/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = [item['skill']['id'] for item in res.data]
+        self.assertNotIn(authored_public.id, ids)
+        self.assertNotIn(private_kick.id, ids)
+        self.assertEqual(ids[0], self.kick.id)
+        self.assertIn('my_private_kick', res.data[0]['reason'])
