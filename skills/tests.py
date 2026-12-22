@@ -29,6 +29,23 @@ class SkillsApiTests(APITestCase):
         )
         self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
 
+        # 전체 멤버 대상 고위험 강퇴는 차단되어야 함 (PR #9 안전 규칙)
+        unsafe_res = self.client.post(
+            '/api/skills/',
+            {
+                'category_id': self.category.id,
+                'name': 'kick_all_unsafe',
+                'description': '전체 멤버 강퇴 시도',
+                'steps': [
+                    {'order': 1, 'tool': 'get_members', 'args': {'limit': 20}},
+                    {'order': 2, 'tool': 'kick_member', 'args': {'reason': '장기 미활동'}},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(unsafe_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 역할로 대상을 좁힌 강퇴는 승인 단계 자동 삽입 후 허용
         good_res = self.client.post(
             '/api/skills/',
             {
@@ -37,7 +54,7 @@ class SkillsApiTests(APITestCase):
                 'description': '비활성 멤버를 강퇴합니다.',
                 'tags': ['강퇴', '정리'],
                 'steps': [
-                    {'order': 1, 'tool': 'get_members', 'args': {'limit': 20}},
+                    {'order': 1, 'tool': 'get_members_by_role', 'args': {'role_name': '비활성'}},
                     {'order': 2, 'tool': 'kick_member', 'args': {'reason': '장기 미활동'}},
                 ],
             },
@@ -48,7 +65,7 @@ class SkillsApiTests(APITestCase):
         self.assertEqual(skill.risk_level, Skill.RISK_HIGH)
         self.assertEqual(
             [s['tool'] for s in skill.steps],
-            ['get_members', 'request_user_approval', 'kick_member'],
+            ['get_members_by_role', 'request_user_approval', 'kick_member'],
         )
         self.assertEqual(skill.tags, ['강퇴', '정리'])
 
