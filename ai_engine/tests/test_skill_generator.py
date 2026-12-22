@@ -65,7 +65,8 @@ class GeneratorTests(unittest.TestCase):
 
     def test_empty_steps(self):
         with self.assertRaises(SkillGenerationError) as ctx:
-            self._run(['{"name": "x", "steps": []}'])
+            # 빈 steps는 한 번 다시 요청하므로 두 번 다 비어 있어야 실패한다
+            self._run(['{"name": "x", "steps": []}', '{"name": "x", "steps": []}'])
         self.assertEqual(ctx.exception.code, ERROR_EMPTY_STEPS)
 
     def test_llm_call_failure(self):
