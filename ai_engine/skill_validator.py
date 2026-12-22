@@ -172,7 +172,9 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
     errors: list[tuple[str, str]] = []
     # 앞 단계까지의 멤버 목록 상태: None(없음) / 'all'(서버 전체) / 'narrowed'(조건으로 좁힘)
     member_source = None
-    used_since_source = False  # 마지막으로 고른 멤버 목록을 대상 Tool이 이미 썼는지
+    used_since_source = False  # 마지막으로 고른 멤버 목록을 대상 Tool이나 요약 메시지가 이미 썼는지
+    acted_since_source = False  # 마지막으로 고른 멤버 목록에 대상 Tool을 실행했는지 (요약 메시지는 제외)
+    lost_condition = False  # 좁힌 목록을 요약만 하고 새 목록으로 바꿨는지 (한 번 사라지면 끝까지 유지)
     # 실행기는 order 순으로 실행하므로 같은 순서로 본다 (order가 없으면 원래 위치 순서)
     ordered = sorted(
         enumerate(steps, start=1),
@@ -204,6 +206,12 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
                     f'{idx}번째 step: 서버 전체 멤버를 대상으로 {_ACTION_NAMES[tool_name]}할 수 없습니다. '
                     '역할(get_members_by_role)이나 가입일(filter_members_by_join_date)로 대상을 좁혀 주세요.',
                 ))
+            elif lost_condition:
+                errors.append((
+                    ERROR_INVALID_ARGS,
+                    f'{idx}번째 step: 앞에서 좁힌 멤버 조건이 새 조회로 사라졌습니다. '
+                    '멤버를 다시 조회하지 말고 좁힌 목록에 바로 실행하거나, Skill을 나눠 주세요.',
+                ))
         if tool_name in MEMBER_REPLACE_TOOLS and member_source is not None and not used_since_source:
             errors.append((
                 ERROR_INVALID_ARGS,
@@ -211,15 +219,17 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
                 '조건을 더하려면 filter_members_by_join_date를 쓰거나, 필요 없는 조회 단계를 빼 주세요.',
             ))
         if tool_name in MEMBER_TARGET_TOOLS:
-            used_since_source = True
+            used_since_source = acted_since_source = True
         elif tool_name == 'send_channel_message' and args.get('summary'):
             used_since_source = True
         if tool_name in MEMBER_SOURCE_TOOLS:
             if tool_name == 'filter_members_by_join_date':
                 member_source = 'narrowed'
             else:
+                if member_source == 'narrowed' and used_since_source and not acted_since_source:
+                    lost_condition = True
                 member_source = 'all' if tool_name == 'get_members' else 'narrowed'
-                used_since_source = False
+                used_since_source = acted_since_source = False
     return errors
 
 
