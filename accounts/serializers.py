@@ -43,6 +43,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
     followers_count = serializers.IntegerField(source='followers.count', read_only=True)
     following_count = serializers.IntegerField(source='following.count', read_only=True)
     is_following = serializers.SerializerMethodField()
+    is_discord_linked = serializers.SerializerMethodField()
+    discord_id = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -53,12 +55,27 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'bio',
             'preferred_tags',
             'role',
+            'is_discord_linked',
+            'discord_id',
             'followers_count',
             'following_count',
             'is_following',
             'date_joined',
         ]
         read_only_fields = ['id', 'username', 'role', 'date_joined']
+
+    def _get_discord_account(self, obj):
+        cache_attr = '_cached_discord_social_account'
+        if not hasattr(obj, cache_attr):
+            setattr(obj, cache_attr, obj.socialaccount_set.filter(provider='discord').first())
+        return getattr(obj, cache_attr)
+
+    def get_is_discord_linked(self, obj) -> bool:
+        return self._get_discord_account(obj) is not None
+
+    def get_discord_id(self, obj) -> str:
+        account = self._get_discord_account(obj)
+        return account.uid if account else ''
 
     def get_is_following(self, obj) -> bool:
         request = self.context.get('request')
