@@ -71,6 +71,7 @@ class Skill(models.Model):
     view_count = models.PositiveIntegerField(default=0)
     use_count = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_ACTIVE)
+    is_public = models.BooleanField(default=True)
     version = models.PositiveIntegerField(default=1)
 
     likes = models.ManyToManyField(

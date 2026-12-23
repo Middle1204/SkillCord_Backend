@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
 import discord
 
+KST = timezone(timedelta(hours=9))
 PLACEHOLDER_VALUES = {'', '대상역할', '대상멤버ID', '대상채널ID'}
 MAX_DESTRUCTIVE_TARGETS = 25
 
@@ -150,8 +151,9 @@ def _build_ctx_summary(ctx: dict[str, Any]) -> str:
 
 
 def _parse_date(date_str: str) -> datetime:
+    """YYYY-MM-DD 날짜를 KST 자정(00:00:00+09:00)으로 변환합니다."""
     dt = datetime.strptime(date_str.strip(), '%Y-%m-%d')
-    return dt.replace(tzinfo=timezone.utc)
+    return dt.replace(tzinfo=KST)
 
 
 async def execute_skill_steps(
@@ -222,9 +224,10 @@ async def execute_skill_steps(
                         continue
                     if joined.tzinfo is None:
                         joined = joined.replace(tzinfo=timezone.utc)
-                    if before_dt and joined >= before_dt:
+                    joined_kst = joined.astimezone(KST)
+                    if before_dt and joined_kst >= before_dt:
                         continue
-                    if after_dt and joined <= after_dt:
+                    if after_dt and joined_kst < after_dt:
                         continue
                     filtered.append(m)
                 ctx['members'] = filtered

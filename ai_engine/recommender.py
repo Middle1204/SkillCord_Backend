@@ -10,7 +10,6 @@
 """
 
 import math
-import re
 from collections import Counter
 
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -34,16 +33,19 @@ SIMILARITY_WEIGHT, RATING_WEIGHT, POPULARITY_WEIGHT = 0.6, 0.25, 0.15
 MIN_SIMILARITY = 0.2  # 이보다 낮으면 후보에서 뺌
 SIMILAR_FOUND_THRESHOLD = 0.5  # 이 이상이면 "비슷한 Skill이 이미 있어요"
 BAYESIAN_REVIEW_COUNT = 5  # 베이지안 평균의 C
+PERSONAL_CATEGORY_WEIGHT = 0.2  # 맞춤 추천: 관심 분야 비율(0~1)에 곱하는 값
+PERSONAL_MAX_INTERESTS = 20  # 맞춤 추천: 비교에 쓰는 관심 Skill 수
+SURVEY_MIN_SIMILARITY = 0.25  # 문답 추천: 운영 목적 문장과의 유사도가 이보다 낮으면 목적 연관으로 보지 않음
+SURVEY_SIMILARITY_SCALE = 6.0  # 문답 추천: 유사도(0~1)를 점수에 더할 때 곱하는 값
 
-
-def _tokenize(text: str) -> list[str]:
-    return re.findall(r'[0-9a-zA-Z가-힣_]+', text.lower())
-
-
-def _candidate_tokens(c: RecommendationCandidate) -> set[str]:
-    tokens = _tokenize(f"{c['name']} {c['description']} {c['category_slug']}")
-    tokens.extend(t.lower() for t in c.get('required_tools', []))
-    return set(tokens)
+# 추천 이유에 보여줄 카테고리 이름 (skills.json Category와 같은 이름)
+CATEGORY_NAMES = {
+    'moderation': '모더레이션',
+    'utility': '유틸리티',
+    'welcome': '웰컴 · 온보딩',
+    'alert': '알림 · 공지',
+    'analytics': '통계 · 분석',
+}
 
 
 def _popularity_score(c: RecommendationCandidate) -> float:
@@ -55,25 +57,40 @@ def recommend_by_survey(
     candidates: list[RecommendationCandidate],
     top_k: int = 6,
 ) -> list[RecommendationItem]:
-    """문답(서버 목적/선호 카테고리/위험도 제외) 기반 추천."""
+    """문답(서버 목적/선호 카테고리/위험도 제외) 기반 추천.
+
+    운영 목적 문장은 단어 겹침 대신 TF-IDF 유사도로 비교하고,
+    SURVEY_MIN_SIMILARITY보다 낮으면 목적과 관련 없는 Skill로 본다.
+    목적이나 카테고리를 입력했는데 둘 다 맞지 않는 Skill은 결과에서 뺀다.
+    """
     preferred_categories = {s.lower() for s in survey.get('preferred_categories', [])}
-    purpose_tokens = set(_tokenize(survey.get('purpose', '')))
+    purpose = (survey.get('purpose') or '').strip()
     exclude_high_risk = bool(survey.get('exclude_high_risk', False))
 
+    pool = [
+        c for c in candidates
+        if not (exclude_high_risk and c.get('risk_level') == 'high')
+    ]
+    if purpose and pool:
+        query = {'text': purpose, 'tags': purpose}
+        similarities = _similarities(query, pool, TEXT_TO_SKILL_WEIGHTS)
+    else:
+        similarities = [0.0] * len(pool)
+    has_condition = bool(purpose or preferred_categories)
+
     scored: list[RecommendationItem] = []
-    for c in candidates:
-        if exclude_high_risk and c.get('risk_level') == 'high':
-            continue
+    for c, similarity in zip(pool, similarities):
         score = _popularity_score(c)
         reasons: list[str] = []
         if c['category_slug'].lower() in preferred_categories:
             score += 4.0
-            reasons.append(f"선택하신 '{c['category_slug']}' 카테고리 일치")
-        overlap = len(purpose_tokens & _candidate_tokens(c))
-        if overlap:
-            score += overlap * 1.5
-            reasons.append('운영 목적 키워드 연관')
+            reasons.append(f"선택하신 '{CATEGORY_NAMES.get(c['category_slug'], c['category_slug'])}' 카테고리 일치")
+        if similarity >= SURVEY_MIN_SIMILARITY:
+            score += similarity * SURVEY_SIMILARITY_SCALE
+            reasons.append(f'운영 목적과 유사 (유사도 {similarity:.2f})')
         if not reasons:
+            if has_condition:
+                continue  # 입력한 조건과 관련 없는 Skill은 채워 넣지 않는다
             reasons.append('커뮤니티 인기 및 평점 상위 Skill')
         scored.append(
             {
@@ -106,24 +123,36 @@ def _skill_fields(c: RecommendationCandidate) -> dict[str, str]:
     }
 
 
+def _similarity_rows(
+    queries: list[dict[str, str]],
+    candidates: list[RecommendationCandidate],
+    weights: dict[str, float],
+) -> list[list[float]]:
+    """필드 묶음마다 TF-IDF 코사인 유사도를 구해 가중치를 곱해 더한다. 질의마다 한 줄씩 돌려준다."""
+    fields = [_skill_fields(c) for c in candidates]
+    totals = [[0.0] * len(candidates) for _ in queries]
+    for name, weight in weights.items():
+        texts = [f[name] for f in fields]
+        if not any(q[name].strip() for q in queries) or not any(t.strip() for t in texts):
+            continue
+        vectorizer = TfidfVectorizer(analyzer='char_wb', ngram_range=(2, 3))
+        matrix = vectorizer.fit_transform(texts)
+        # TF-IDF 벡터는 길이가 1로 맞춰져 있어 내적이 곧 코사인 유사도다
+        scores = (vectorizer.transform([q[name] for q in queries]) @ matrix.T).toarray()
+        totals = [
+            [total + weight * float(score) for total, score in zip(row, score_row)]
+            for row, score_row in zip(totals, scores)
+        ]
+    return totals
+
+
 def _similarities(
     query: dict[str, str],
     candidates: list[RecommendationCandidate],
     weights: dict[str, float],
 ) -> list[float]:
-    """필드 묶음마다 TF-IDF 코사인 유사도를 구해 가중치를 곱해 더한다."""
-    fields = [_skill_fields(c) for c in candidates]
-    totals = [0.0] * len(candidates)
-    for name, weight in weights.items():
-        texts = [f[name] for f in fields]
-        if not query[name].strip() or not any(t.strip() for t in texts):
-            continue
-        vectorizer = TfidfVectorizer(analyzer='char_wb', ngram_range=(2, 3))
-        matrix = vectorizer.fit_transform(texts)
-        # TF-IDF 벡터는 길이가 1로 맞춰져 있어 내적이 곧 코사인 유사도다
-        scores = (matrix @ vectorizer.transform([query[name]]).T).toarray().ravel()
-        totals = [total + weight * float(score) for total, score in zip(totals, scores)]
-    return totals
+    """질의 하나와 모든 후보의 유사도."""
+    return _similarity_rows([query], candidates, weights)[0]
 
 
 def _review_count(c: RecommendationCandidate) -> int:
@@ -196,32 +225,51 @@ def recommend_personal(
     activity_logs: list[dict],
     candidates: list[RecommendationCandidate],
     top_k: int = 6,
+    interest_skills: list[RecommendationCandidate] | None = None,
+    excluded_skill_ids: list[int] | None = None,
 ) -> list[RecommendationItem]:
-    """내 봇에 장착되지 않은 Skill 중 활동·선호 기반 개인화 추천."""
-    installed_set = set(installed_skill_ids)
-    by_id = {c['id']: c for c in candidates}
+    """장착·활동·실행한 Skill(관심 Skill)과 내용이 비슷한 Skill을 먼저 추천한다.
 
-    category_affinity: Counter[str] = Counter()
-    for tag in preferred_tags:
-        category_affinity[tag.lower()] += 2.0
+    점수 = 0.6 × 관심 Skill과의 유사도 + 0.2 × 관심 분야 비율 + 평점·인기 점수.
+    interest_skills에는 비공개 등 후보에 없는 관심 Skill 정보를 넣는다.
+    excluded_skill_ids는 내가 만든 Skill처럼 장착하지 않았어도 추천에서 뺄 Skill이다.
+    """
+    known = {c['id']: c for c in [*candidates, *(interest_skills or [])]}
+    interest: Counter[int] = Counter()
+    for skill_id in installed_skill_ids:
+        interest[skill_id] += ACTION_WEIGHTS['install']
     for log in activity_logs:
-        skill = by_id.get(log.get('skill_id'))
-        if skill:
-            weight = ACTION_WEIGHTS.get(log.get('action_type', ''), 1.0)
-            category_affinity[skill['category_slug'].lower()] += weight
+        interest[log.get('skill_id')] += ACTION_WEIGHTS.get(log.get('action_type', ''), 1.0)
+    top_interest = [(known[i], w) for i, w in interest.most_common() if i in known][:PERSONAL_MAX_INTERESTS]
 
+    category_affinity: Counter[str] = Counter({tag.lower(): 2.0 for tag in preferred_tags})
+    for skill, weight in top_interest:
+        category_affinity[skill['category_slug'].lower()] += weight
+    max_affinity = max(category_affinity.values(), default=1.0)
+
+    # 후보마다 가장 가까운 관심 Skill 하나를 고른다. 많이 쓴 Skill일수록 비중이 크다.
+    closest: list[tuple[float, str]] = [(0.0, '')] * len(candidates)
+    rows = _similarity_rows([_skill_fields(s) for s, _ in top_interest], candidates, SKILL_TO_SKILL_WEIGHTS)
+    for (skill, weight), row in zip(top_interest, rows):
+        ratio = math.sqrt(weight / top_interest[0][1])
+        for i, (c, similarity) in enumerate(zip(candidates, row)):
+            if c['id'] != skill['id'] and similarity >= MIN_SIMILARITY:
+                closest[i] = max(closest[i], (ratio * similarity, skill['name']))
+
+    excluded = {*installed_skill_ids, *(excluded_skill_ids or [])}
     scored: list[RecommendationItem] = []
-    for c in candidates:
-        if c['id'] in installed_set:
+    for c, (similarity, source), quality in zip(candidates, closest, _quality_scores(candidates)):
+        if c['id'] in excluded:
             continue
-        cat_score = category_affinity.get(c['category_slug'].lower(), 0.0)
-        pop = _popularity_score(c)
-        score = cat_score * 0.6 + pop
-        reason = (
-            f"최근 관심/활동이 많은 '{c['category_slug']}' 분야 추천"
-            if cat_score > 0
-            else '내 봇에 아직 없는 인기 검증 Skill'
-        )
+        slug = c['category_slug']
+        affinity = category_affinity.get(slug.lower(), 0.0) / max_affinity
+        if source:
+            reason = f"내가 쓴 '{source}' Skill과 비슷한 기능"
+        elif affinity:
+            reason = f"최근 관심/활동이 많은 '{CATEGORY_NAMES.get(slug, slug)}' 분야 추천"
+        else:
+            reason = '내 봇에 아직 없는 인기 검증 Skill'
+        score = SIMILARITY_WEIGHT * similarity + PERSONAL_CATEGORY_WEIGHT * affinity + quality
         scored.append({'skill_id': c['id'], 'score': round(score, 3), 'reason': reason})
 
     scored.sort(key=lambda x: x['score'], reverse=True)
@@ -304,14 +352,26 @@ PATTERN_MIN_COUNT = 3  # 횟수
 PATTERN_MESSAGE = '자주 만드는 작업이에요. Skill로 저장해 둘까요?'
 
 
-def _as_datetime(value):
-    from datetime import datetime
+def _as_datetime(value, like=None):
+    """datetime 또는 ISO 문자열을 datetime으로 바꾼다.
 
-    if isinstance(value, datetime):
-        return value
+    like(기준 시각)와 시간대 정보 유무가 다르면 UTC로 맞춰 비교할 수 있게 한다.
+    """
+    from datetime import datetime, timezone
+
     if isinstance(value, str):
-        return datetime.fromisoformat(value.replace('Z', '+00:00'))
-    return None
+        try:
+            value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if like is not None:
+        if like.tzinfo is not None and value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        elif like.tzinfo is None and value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def detect_repeated_patterns(
@@ -340,7 +400,7 @@ def detect_repeated_patterns(
     for log in generation_logs:
         if log.get('status', 'success') != 'success' or log.get('generated_skill_id'):
             continue
-        created_at = _as_datetime(log.get('created_at'))
+        created_at = _as_datetime(log.get('created_at'), like=since)
         sequence = tuple(log.get('tool_sequence') or [])
         if not sequence or created_at is None or created_at < since:
             continue

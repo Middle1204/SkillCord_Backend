@@ -4,6 +4,8 @@ API Key가 미설정된 개발 초기에는 프론트/백엔드 연동을 위한
 """
 
 import json
+import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +16,12 @@ from ._llm_client import (
     is_llm_auth_error,
 )
 from .contracts import SkillDraft
-from .skill_validator import ERROR_INVALID_ARGS, ERROR_UNKNOWN_TOOL, find_step_errors
+from .skill_validator import (
+    ERROR_INVALID_ARGS,
+    ERROR_TOO_MANY_STEPS,
+    ERROR_UNKNOWN_TOOL,
+    find_step_errors,
+)
 
 # 다시 만들기 횟수 (v2 05 문서 기준 최대 1회). 파싱 실패와 검증 실패가 이 횟수를 함께 쓴다
 MAX_PARSE_RETRIES = 1
@@ -31,9 +38,14 @@ ERROR_UNSUPPORTED = 'UNSUPPORTED_REQUEST'
 VALIDATION_SUMMARY = {
     ERROR_UNKNOWN_TOOL: '지원하지 않는 기능이 들어 있어 Skill을 만들지 못했어요.',
     ERROR_INVALID_ARGS: '요청 내용 중 일부를 이해하지 못해 Skill을 만들지 못했어요.',
+    ERROR_TOO_MANY_STEPS: '단계가 너무 많은 요청이에요. 나눠서 요청해 주세요.',
 }  # 허용 Tool로는 만들 수 없는 요청 (재시도하지 않음)
 
 MAX_TAGS = 5  # 생성 Skill에 붙이는 태그 최대 수
+CATEGORY_SLUGS = ('moderation', 'utility', 'welcome', 'analytics', 'alert')  # 프롬프트 규칙 2와 같은 값
+DEFAULT_CATEGORY = 'utility'
+DEFAULT_NAME = 'generated_skill'
+MAX_NAME_LENGTH = 100
 
 
 class SkillGenerationError(Exception):
@@ -55,6 +67,36 @@ def _load_system_prompt() -> str:
     return (
         'You generate declarative Discord bot Skills as JSON using only the allowed tools.'
     )
+
+
+KST = timezone(timedelta(hours=9))
+_WEEKDAYS = '월화수목금토일'
+
+
+def korea_today(now: Optional[datetime] = None) -> date:
+    """한국 시간 기준 오늘 날짜. now는 시간대가 있는 시각이어야 한다."""
+    return (now or datetime.now(KST)).astimezone(KST).date()
+
+
+def build_date_context(today: date) -> str:
+    """프롬프트에 넣는 오늘 날짜와 자주 쓰는 기간 값.
+
+    LLM은 오늘 날짜를 모르고 날짜 계산도 자주 틀리므로, 계산이 끝난 값을 그대로 준다.
+    after는 그 날짜부터, before는 그 날짜 전까지다 (실행기 filter_members_by_join_date 기준).
+    """
+    month_start = today.replace(day=1)
+    last_month_start = (month_start - timedelta(days=1)).replace(day=1)
+    periods = [
+        ('오늘', f'after={today}'),
+        ('최근 7일', f'after={today - timedelta(days=7)}'),
+        ('최근 30일', f'after={today - timedelta(days=30)}'),
+        ('이번 주', f'after={today - timedelta(days=today.weekday())}'),
+        ('이번 달', f'after={month_start}'),
+        ('지난달', f'after={last_month_start}, before={month_start}'),
+        ('올해', f'after={today.replace(month=1, day=1)}'),
+    ]
+    lines = '\n'.join(f'- {name}: {value}' for name, value in periods)
+    return f'오늘 날짜: {today} ({_WEEKDAYS[today.weekday()]}요일, 한국 시간)\n{lines}'
 
 
 def _fallback_draft(user_prompt: str) -> SkillDraft:
@@ -120,13 +162,63 @@ def _normalize_tags(raw) -> list[str]:
     return tags
 
 
+_CODE_FENCE = re.compile(r'^\s*```[a-zA-Z]*\s*\n?(.*?)\n?\s*```\s*$', re.DOTALL)
+
+
 def _parse_draft(content: Optional[str]) -> Optional[dict]:
-    """LLM 응답을 dict로 바꾼다. JSON 객체가 아니면 None."""
-    try:
-        parsed = json.loads(content or '')
-    except (json.JSONDecodeError, TypeError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    """LLM 응답을 dict로 바꾼다. JSON 객체가 아니면 None.
+
+    ```json ... ``` 코드블록으로 감싸 오거나 앞뒤에 설명 글이 붙어도 가운데 JSON 객체를 읽는다.
+    """
+    text = (content or '').strip()
+    fence = _CODE_FENCE.match(text)
+    if fence:
+        text = fence.group(1).strip()
+    candidates = [text]
+    start, end = text.find('{'), text.rfind('}')
+    if 0 <= start < end and (start, end) != (0, len(text) - 1):
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _normalize_steps(steps: list) -> list:
+    """order 순으로 정렬하고 1부터 다시 번호를 매긴다. order가 없으면 원래 위치 순서를 따른다."""
+    indexed = list(enumerate(steps, start=1))
+    indexed.sort(
+        key=lambda pair: pair[1].get('order')
+        if isinstance(pair[1], dict) and isinstance(pair[1].get('order'), int) and not isinstance(pair[1].get('order'), bool)
+        else 10**6 + pair[0]
+    )
+    normalized = []
+    for new_order, (_, step) in enumerate(indexed, start=1):
+        if isinstance(step, dict):
+            step = {**step, 'order': new_order}
+        normalized.append(step)
+    return normalized
+
+
+def _normalize_name(raw) -> str:
+    """Skill 이름을 snake_case 영문으로 맞춘다. 쓸 수 있는 글자가 없으면 DEFAULT_NAME."""
+    name = re.sub(r'[^a-z0-9]+', '_', str(raw or '').lower()).strip('_')
+    return name[:MAX_NAME_LENGTH] or DEFAULT_NAME
+
+
+def _finalize_draft(parsed: dict, user_prompt: str) -> dict:
+    """검증을 통과한 초안의 이름·설명·카테고리·태그를 저장할 수 있는 형태로 정리한다."""
+    parsed['name'] = _normalize_name(parsed.get('name'))
+    description = parsed.get('description')
+    parsed['description'] = description.strip() if isinstance(description, str) and description.strip() else user_prompt.strip()
+    slug = str(parsed.get('category_slug') or '').strip().lower()
+    parsed['category_slug'] = slug if slug in CATEGORY_SLUGS else DEFAULT_CATEGORY
+    parsed['tags'] = _normalize_tags(parsed.get('tags'))
+    return parsed
 
 
 def generate_skill(
@@ -136,10 +228,12 @@ def generate_skill(
     base_url: Optional[str] = None,
     model: str = 'gpt-4o-mini',
     similar_skills: Optional[list[dict]] = None,
+    today: Optional[date] = None,
 ) -> SkillDraft:
     """자연어 요청을 분석해 선언형 Skill 초안을 생성합니다.
 
     similar_skills: 비슷한 Skill(name, description, steps) 목록. 주면 프롬프트 참고용으로 넣는다.
+    today: "최근 7일" 같은 표현의 기준 날짜. 안 주면 한국 시간 기준 오늘.
     실패하면 SkillGenerationError를 던진다
     (code: PARSE_FAILED / EMPTY_STEPS / LLM_CALL_FAILED / LLM_AUTH_REQUIRED / UNSUPPORTED_REQUEST).
     """
@@ -153,7 +247,7 @@ def generate_skill(
     messages = [
         {
             'role': 'system',
-            'content': f'{system_prompt}\n\nAllowed Tools:\n{tools_text}'
+            'content': f'{system_prompt}\n\n{build_date_context(today or korea_today())}\n\nAllowed Tools:\n{tools_text}'
             + _similar_skills_text(similar_skills),
         },
         {'role': 'user', 'content': user_prompt},
@@ -189,19 +283,24 @@ def generate_skill(
                     ERROR_UNSUPPORTED, f'{message} ({reason})' if reason else message, total_tokens
                 )
             if not isinstance(parsed.get('steps'), list) or not parsed['steps']:
-                raise SkillGenerationError(
-                    ERROR_EMPTY_STEPS, '요청을 처리할 수 있는 단계를 만들지 못했습니다.', total_tokens
-                )
-            step_errors = find_step_errors(parsed['steps'])
+                # 빈 steps도 한 번 더 요청한다 (재시도 횟수는 파싱 실패·검증 실패와 공유)
+                step_errors = [(ERROR_EMPTY_STEPS, 'steps가 비어 있습니다. 요청을 처리하는 단계를 1개 이상 넣으세요. '
+                                'Allowed Tools로 처리할 수 없다면 cannot_build로 응답하세요.')]
+            else:
+                parsed['steps'] = _normalize_steps(parsed['steps'])
+                step_errors = find_step_errors(parsed['steps'])
             if not step_errors:
-                parsed['tags'] = _normalize_tags(parsed.get('tags'))
+                parsed = _finalize_draft(parsed, user_prompt)
                 parsed['token_usage'] = total_tokens
                 return parsed
             # 검증 실패: 오류 내용을 LLM에 알려 주고 다시 만든다 (재시도 횟수는 파싱 실패와 공유)
             code = step_errors[0][0]
             details = '\n'.join(f'- {message}' for _, message in step_errors)
             retry_note = f'방금 만든 Skill에 다음 문제가 있습니다. 고쳐서 JSON 객체만 다시 출력하세요.\n{details}'
-            last_error = (code, VALIDATION_SUMMARY.get(code, VALIDATION_SUMMARY[ERROR_INVALID_ARGS]))
+            if code == ERROR_EMPTY_STEPS:
+                last_error = (code, '요청을 처리할 수 있는 단계를 만들지 못했습니다.')
+            else:
+                last_error = (code, VALIDATION_SUMMARY.get(code, VALIDATION_SUMMARY[ERROR_INVALID_ARGS]))
 
         if attempt < MAX_PARSE_RETRIES:
             messages = messages + [

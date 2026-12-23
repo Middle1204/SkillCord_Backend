@@ -16,7 +16,7 @@ from ai_engine.skill_generator import (
     SkillGenerationError,
     generate_skill,
 )
-from ai_engine.skill_validator import validate_skill
+from ai_engine.skill_validator import check_skill_for_publish, validate_skill
 from recommendations.services import build_recommendation_candidates
 from skills.models import Category, Skill
 from skills.serializers import SkillDetailSerializer
@@ -109,17 +109,26 @@ def generate_skill_view(request):
                 or Category.objects.first()
             )
             if category is not None:
+                pub = check_skill_for_publish(
+                    {
+                        'steps': draft['steps'],
+                        'required_tools': validation.required_tools,
+                        'risk_level': validation.risk_level,
+                    }
+                )
+                target = pub['fixed_skill'] if pub['ok'] and pub['fixed_skill'] else draft
                 saved_skill = Skill.objects.create(
                     author=request.user,
                     category=category,
                     name=skill_name,
                     description=skill_description,
                     tags=draft.get('tags', []) if isinstance(draft.get('tags'), list) else [],
-                    steps=draft['steps'],
-                    required_tools=validation.required_tools,
-                    risk_level=validation.risk_level,
+                    steps=target['steps'],
+                    required_tools=target.get('required_tools', validation.required_tools),
+                    risk_level=target.get('risk_level', validation.risk_level),
                     source_type=Skill.SOURCE_AI,
                     is_executable=validation.is_executable,
+                    is_public=bool(pub['ok']),
                 )
 
         AgentGenerationLog.objects.create(

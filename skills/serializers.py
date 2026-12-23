@@ -1,7 +1,7 @@
 from rest_framework import serializers
 
 from accounts.serializers import UserPublicSerializer
-from ai_engine.skill_validator import validate_skill
+from ai_engine.skill_validator import check_skill_for_publish, validate_skill
 
 from .models import Category, Skill
 
@@ -37,6 +37,7 @@ class SkillListSerializer(serializers.ModelSerializer):
             'likes_count',
             'is_liked',
             'is_bookmarked',
+            'is_public',
             'created_at',
         ]
 
@@ -84,6 +85,7 @@ class SkillCreateUpdateSerializer(serializers.ModelSerializer):
             'steps',
             'source_type',
             'source_url',
+            'is_public',
         ]
 
     def validate(self, attrs):
@@ -92,6 +94,30 @@ class SkillCreateUpdateSerializer(serializers.ModelSerializer):
         result = validate_skill(payload)
         if not result.is_valid:
             raise serializers.ValidationError({'steps': result.errors})
+
+        will_be_public = attrs.get(
+            'is_public',
+            getattr(self.instance, 'is_public', True),
+        )
+        if will_be_public:
+            pub = check_skill_for_publish(
+                {
+                    'steps': payload['steps'],
+                    'required_tools': result.required_tools,
+                    'risk_level': result.risk_level,
+                }
+            )
+            if not pub['ok']:
+                raise serializers.ValidationError(
+                    {'steps': [err['message'] for err in pub['errors']]}
+                )
+            fixed = pub['fixed_skill']
+            attrs['steps'] = fixed['steps']
+            attrs['required_tools'] = fixed['required_tools']
+            attrs['risk_level'] = fixed['risk_level']
+            attrs['is_executable'] = fixed['is_executable']
+            return attrs
+
         attrs['steps'] = payload['steps']
         attrs['required_tools'] = result.required_tools
         attrs['risk_level'] = result.risk_level

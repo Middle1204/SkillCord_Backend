@@ -12,5 +12,6 @@ urlpatterns = [
     path('skills/<int:pk>/bookmark/', views.toggle_skill_bookmark, name='skill-toggle-bookmark'),
     path('skills/<int:pk>/similar/', similar_skills, name='skill-similar'),
     path('skills/publish-check/', views.publish_check, name='skill-publish-check'),
+    path('skills/<int:pk>/publish/', views.publish_skill, name='skill-publish'),
     path('skills/<int:pk>/review-summary/', views.review_summary, name='skill-review-summary'),
 ]

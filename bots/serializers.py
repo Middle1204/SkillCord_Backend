@@ -78,6 +78,17 @@ class BotUpsertSerializer(serializers.ModelSerializer):
         model = Bot
         fields = ['name', 'guild_id', 'owner_discord_id', 'bot_token', 'is_active']
 
+    def validate_bot_token(self, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            return ''
+        parts = cleaned.split('.')
+        if len(parts) != 3 or not all(parts):
+            raise serializers.ValidationError(
+                '봇 토큰 형식이 올바르지 않습니다. Discord Developer Portal → 봇(Bot) 탭의 "토큰 초기화(Reset Token)"로 받은 값을 넣어 주세요.'
+            )
+        return cleaned
+
     def save(self, owner):
         raw_token = self.validated_data.pop('bot_token', None)
         bot, _ = Bot.objects.get_or_create(
@@ -87,10 +98,12 @@ class BotUpsertSerializer(serializers.ModelSerializer):
         for attr, val in self.validated_data.items():
             setattr(bot, attr, val)
 
+        # 설정을 새로 저장하면 이전 연결 오류 문구는 초기화
+        bot.last_error = ''
+
         if raw_token:
             bot.encrypted_bot_token = encrypt_bot_token(raw_token)
             bot.token_preview = mask_bot_token(raw_token)
-            bot.last_error = ''
             if not bot_manager.get_status(bot.id).get('is_running'):
                 bot.connection_status = Bot.STATUS_DISCONNECTED
 
