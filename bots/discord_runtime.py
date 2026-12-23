@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import inspect
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -30,7 +31,14 @@ from ai_engine.tool_planner import plan_tools_for_request
 from skills.models import Category, Skill
 
 from .crypto import decrypt_bot_token
-from .executor import SkillExecutionResult, execute_skill_steps, infer_slash_params, sanitize_command_name
+from .executor import (
+    SkillExecutionResult,
+    SlashParamSpec,
+    execute_skill_steps,
+    infer_slash_param_specs,
+    infer_slash_params,
+    sanitize_command_name,
+)
 from .models import Bot, BotExecutionLog, BotInstalledSkill
 
 logger = logging.getLogger(__name__)
@@ -182,8 +190,15 @@ def _db_record_execution_log(
 
 def _db_plan_skill_tools(prompt: str) -> dict[str, Any]:
     """LLM 호출 전에 요청에 맞는 Tool 탐색과 역할 요약을 계산한다."""
+    from django.conf import settings
+
     close_old_connections()
-    plan = plan_tools_for_request(prompt, ALLOWED_TOOLS)
+    plan = plan_tools_for_request(
+        prompt,
+        ALLOWED_TOOLS,
+        api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
+        base_url=settings.OPENAI_BASE_URL or None,
+    )
     similar_skills = _find_similar_skills(prompt)
     return {
         **plan,
@@ -728,6 +743,11 @@ class SkillCordBot(discord.Client):
         )
         embed.add_field(name='실행 단계', value='\n'.join(steps_lines)[:1024] or '없음', inline=False)
 
+        inferred_specs = infer_slash_param_specs(draft.get('steps', []), {})
+        if inferred_specs:
+            param_text = ', '.join(f'`{spec.name}` ({spec.description})' for spec in inferred_specs)
+            embed.add_field(name='자동 생성될 슬래시 인자', value=param_text[:1024], inline=False)
+
         similar = gen.get('similar_skills') or []
         if similar:
             sim_text = '\n'.join(f'• **{s["name"]}** ({s["reason"]})' for s in similar)
@@ -808,13 +828,13 @@ class SkillCordBot(discord.Client):
             registered.append(cmd_name)
 
             captured = dict(item)
-            slash_params = infer_slash_params(captured['steps'], captured['custom_config'])
-            captured['slash_params'] = slash_params
+            slash_specs = infer_slash_param_specs(captured['steps'], captured['custom_config'])
+            captured['slash_params'] = [spec.name for spec in slash_specs]
             self.tree.add_command(
                 app_commands.Command(
                     name=cmd_name,
                     description=captured['description'][:100],
-                    callback=self._make_skill_slash_callback(captured, slash_params),
+                    callback=self._make_skill_slash_callback(captured, slash_specs),
                 )
             )
 
@@ -832,19 +852,25 @@ class SkillCordBot(discord.Client):
     def _make_skill_slash_callback(
         self,
         item: dict[str, Any],
-        slash_params: Optional[list[str]] = None,
+        slash_specs: Optional[list[SlashParamSpec]] = None,
     ):
-        """Skill steps에 필요한 인자(member/role/channel)에 맞춰 Discord 슬래시 콜백을 생성한다."""
+        """Skill steps에 필요한 인자(유저/역할/채널/메시지/이름/개수/시간 등)에 맞춰 동적 Discord 슬래시 콜백을 생성한다."""
         bot_ref = self
-        params = tuple(slash_params if slash_params is not None else infer_slash_params(item['steps'], item['custom_config']))
+        specs = list(
+            slash_specs
+            if slash_specs is not None
+            else infer_slash_param_specs(item['steps'], item['custom_config'])
+        )
+        type_map = {
+            'member': discord.Member,
+            'role': discord.Role,
+            'channel': discord.TextChannel,
+            'str': str,
+            'int': int,
+        }
+        param_names = [spec.name for spec in specs]
 
-        async def _execute(
-            interaction: discord.Interaction,
-            *,
-            member: Optional[discord.Member] = None,
-            role: Optional[discord.Role] = None,
-            channel: Optional[discord.TextChannel] = None,
-        ) -> None:
+        async def _execute(interaction: discord.Interaction, bound: dict[str, Any]) -> None:
             if item['risk_level'] == Skill.RISK_HIGH and not _is_authorized_actor(
                 bot_ref.owner_discord_id, interaction.user, interaction.guild
             ):
@@ -855,15 +881,26 @@ class SkillCordBot(discord.Client):
                 return
             await interaction.response.defer(ephemeral=False)
             runtime_config = dict(item['custom_config'] or {})
-            if role is not None:
-                runtime_config['role_name'] = role.name
-            if member is not None:
-                runtime_config['user_id'] = str(member.id)
-            if channel is not None:
-                runtime_config['channel_id'] = str(channel.id)
+            target_channel = interaction.channel
+            for spec in specs:
+                val = bound.get(spec.name)
+                if val is None:
+                    continue
+                if spec.kind == 'role':
+                    runtime_config[spec.config_key] = val.name
+                elif spec.kind == 'member':
+                    runtime_config[spec.config_key] = str(val.id)
+                elif spec.kind == 'channel':
+                    runtime_config[spec.config_key] = str(val.id)
+                    target_channel = val
+                elif spec.kind == 'int':
+                    runtime_config[spec.config_key] = int(val)
+                else:
+                    runtime_config[spec.config_key] = str(val).strip()
+
             result = await bot_ref.run_steps_with_channel_approval(
                 guild=interaction.guild,
-                channel=channel or interaction.channel,
+                channel=target_channel,
                 skill_id=item['skill_id'],
                 skill_name=item['skill_name'],
                 steps=item['steps'],
@@ -875,52 +912,37 @@ class SkillCordBot(discord.Client):
             prefix = '✅' if result.status == 'success' else ('🛑' if result.status == 'cancelled' else '❌')
             await interaction.followup.send(f'{prefix} **{item["skill_name"]}** 결과: {result.summary}')
 
-        # from __future__ import annotations 환경에서도 discord.py가 실제 타입을 읽도록 명시적 어노테이션 부여
-        if params == ('member',):
-            async def _cb(interaction, member):
-                await _execute(interaction, member=member)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'return': None}
-            return app_commands.describe(member='대상 멤버 (@유저)')(_cb)
+        async def _cb(interaction, *args, **kwargs):
+            bound = dict(kwargs)
+            for name, val in zip(param_names, args):
+                bound.setdefault(name, val)
+            await _execute(interaction, bound)
 
-        if params == ('role',):
-            async def _cb(interaction, role):
-                await _execute(interaction, role=role)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'role': discord.Role, 'return': None}
-            return app_commands.describe(role='대상 역할 (@역할)')(_cb)
+        sig_params = [
+            inspect.Parameter(
+                'interaction',
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=discord.Interaction,
+            )
+        ]
+        annotations: dict[str, Any] = {'interaction': discord.Interaction, 'return': None}
+        descriptions: dict[str, str] = {}
+        for spec in specs:
+            py_type = type_map.get(spec.kind, str)
+            sig_params.append(
+                inspect.Parameter(
+                    spec.name,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    annotation=py_type,
+                )
+            )
+            annotations[spec.name] = py_type
+            descriptions[spec.name] = spec.description
 
-        if params == ('channel',):
-            async def _cb(interaction, channel):
-                await _execute(interaction, channel=channel)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'channel': discord.TextChannel, 'return': None}
-            return app_commands.describe(channel='대상 채널 (#채널)')(_cb)
-
-        if params == ('member', 'role'):
-            async def _cb(interaction, member, role):
-                await _execute(interaction, member=member, role=role)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'role': discord.Role, 'return': None}
-            return app_commands.describe(member='대상 멤버 (@유저)', role='대상 역할 (@역할)')(_cb)
-
-        if params == ('member', 'channel'):
-            async def _cb(interaction, member, channel):
-                await _execute(interaction, member=member, channel=channel)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'channel': discord.TextChannel, 'return': None}
-            return app_commands.describe(member='대상 멤버 (@유저)', channel='대상 채널 (#채널)')(_cb)
-
-        if params == ('role', 'channel'):
-            async def _cb(interaction, role, channel):
-                await _execute(interaction, role=role, channel=channel)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'role': discord.Role, 'channel': discord.TextChannel, 'return': None}
-            return app_commands.describe(role='대상 역할 (@역할)', channel='대상 채널 (#채널)')(_cb)
-
-        if params == ('member', 'role', 'channel'):
-            async def _cb(interaction, member, role, channel):
-                await _execute(interaction, member=member, role=role, channel=channel)
-            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'role': discord.Role, 'channel': discord.TextChannel, 'return': None}
-            return app_commands.describe(member='대상 멤버 (@유저)', role='대상 역할 (@역할)', channel='대상 채널 (#채널)')(_cb)
-
-        async def _cb(interaction):
-            await _execute(interaction)
-        _cb.__annotations__ = {'interaction': discord.Interaction, 'return': None}
+        _cb.__signature__ = inspect.Signature(sig_params)  # type: ignore[attr-defined]
+        _cb.__annotations__ = annotations
+        if descriptions:
+            return app_commands.describe(**descriptions)(_cb)
         return _cb
 
     async def on_ready(self) -> None:

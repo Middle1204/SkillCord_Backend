@@ -405,10 +405,10 @@ class BotsSecurityAndApiTests(APITestCase):
             ]),
             ['member', 'role'],
         )
-        # private text channel -> member
+        # private text channel with fixed channel_name -> member only
         self.assertEqual(
             infer_slash_params([
-                {'order': 1, 'tool': 'create_text_channel', 'args': {'name': '비밀방', 'private': True}},
+                {'order': 1, 'tool': 'create_text_channel', 'args': {'channel_name': '비밀방', 'private': True}},
             ]),
             ['member'],
         )
@@ -435,6 +435,120 @@ class BotsSecurityAndApiTests(APITestCase):
             ]),
             ['role'],
         )
+        # message input placeholders and bare send_channel_message -> message
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'send_channel_message', 'args': {'content': '입력메시지'}},
+            ]),
+            ['message'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'send_channel_message', 'args': {}},
+            ]),
+            ['message'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'send_channel_message', 'args': {'channel_id': '대상채널ID', 'content': '입력메시지'}},
+            ]),
+            ['channel', 'message'],
+        )
+        # read-only summary send does NOT ask for message
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'get_roles', 'args': {}},
+                {'order': 2, 'tool': 'send_channel_message', 'args': {'summary': True}},
+            ]),
+            [],
+        )
+        # DM + message, nickname, channel_name, purge limit, timeout minutes+reason
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'send_dm', 'args': {'content': '입력메시지'}},
+            ]),
+            ['member', 'message'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'create_text_channel', 'args': {'channel_name': '대상채널명', 'private': True}},
+            ]),
+            ['member', 'channel_name'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'set_nickname', 'args': {'nickname': '입력별명'}},
+            ]),
+            ['member', 'nickname'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'timeout_member', 'args': {'minutes': 0, 'reason': '입력사유'}},
+            ]),
+            ['member', 'reason', 'minutes'],
+        )
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'purge_messages', 'args': {'limit': 0}},
+            ]),
+            ['limit'],
+        )
+
+    def test_sync_commands_binds_dynamic_message_and_channel_slash_args(self):
+        import discord
+        from bots.discord_runtime import SkillCordBot
+        from bots.models import BotInstalledSkill
+
+        msg_skill = Skill.objects.create(
+            category=self.category,
+            name='메세지전송',
+            description='입력한 메시지를 채널에 전송',
+            steps=[{'order': 1, 'tool': 'send_channel_message', 'args': {'channel_id': '대상채널ID', 'content': '입력메시지'}}],
+            required_tools=['send_channel_message'],
+            is_executable=True,
+        )
+        bot = Bot.objects.create(owner=self.owner, name='MsgCmdBot')
+        BotInstalledSkill.objects.create(
+            bot=bot,
+            skill=msg_skill,
+            command_name='메세지전송',
+            is_enabled=True,
+        )
+        client = SkillCordBot(
+            bot_id=bot.id,
+            owner_discord_id='',
+            target_guild_id='',
+            intents=discord.Intents.default(),
+        )
+        client.tree.sync = AsyncMock()
+        async_to_sync(client.sync_commands)()
+
+        cmd = client.tree.get_command('메세지전송')
+        self.assertIsNotNone(cmd)
+        self.assertEqual([(p.name, p.type) for p in cmd.parameters], [
+            ('channel', discord.AppCommandOptionType.channel),
+            ('message', discord.AppCommandOptionType.string),
+        ])
+
+        fake_ch = MagicMock(spec=discord.TextChannel)
+        fake_ch.id = 777
+        interaction = MagicMock(spec=discord.Interaction)
+        interaction.user = MagicMock(id=99, display_name='Admin')
+        interaction.guild = MagicMock()
+        interaction.channel = MagicMock()
+        interaction.response = MagicMock(defer=AsyncMock())
+        interaction.followup = MagicMock(send=AsyncMock())
+
+        with patch.object(
+            client,
+            'run_steps_with_channel_approval',
+            new=AsyncMock(return_value=MagicMock(status='success', summary='전송 완료')),
+        ) as mock_run:
+            async_to_sync(cmd.callback)(interaction, channel=fake_ch, message='안녕하세요')
+            mock_run.assert_awaited_once()
+            cfg = mock_run.await_args.kwargs['custom_config']
+            self.assertEqual(cfg['channel_id'], '777')
+            self.assertEqual(cfg['content'], '안녕하세요')
 
     def test_rename_installed_command_and_korean_collision_rules(self):
         from bots.discord_runtime import _db_rename_installed_command

@@ -80,7 +80,12 @@ def plan_skill_view(request):
     serializer = PlanSkillRequestSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     prompt = serializer.validated_data['prompt']
-    plan = plan_tools_for_request(prompt, ALLOWED_TOOLS)
+    plan = plan_tools_for_request(
+        prompt,
+        ALLOWED_TOOLS,
+        api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
+        base_url=settings.OPENAI_BASE_URL or None,
+    )
     similar_skills = _find_similar_skills(prompt)
     return Response(
         {

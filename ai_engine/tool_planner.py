@@ -2,8 +2,50 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
-from typing import Any
+from typing import Any, Optional
+
+from ._llm_client import create_openai_client
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PLANNER_MODEL = 'gpt-4o-mini'
+PLANNER_TIMEOUT_SEC = 12.0
+PLANNER_MAX_TOKENS = 400
+_CODE_FENCE = re.compile(r'^\s*```[a-zA-Z]*\s*\n?(.*?)\n?\s*```\s*$', re.DOTALL)
+
+PLANNER_SYSTEM_PROMPT = """당신은 Discord 봇 SkillCord의 1단계 요청 분석기입니다.
+사용자의 자연어 요청을 읽고, 아래 Allowed Tools의 description과 params만 보고 핵심 기능을 구현할 수 있는지 정확하게 판단하세요.
+
+판단 규칙:
+1. 반드시 Allowed Tools에 있는 Tool의 name만 사용하세요. 없는 Tool 이름을 지어내지 마세요.
+2. 요청의 핵심 동작이 Allowed Tools의 description/params로 가능하면 can_build=true로 응답하고, 필요한 Tool만 고르세요.
+   - Tool 1개 또는 여러 개를 조합할 수 있습니다. (예: 멤버 필터링 후 강퇴, 채널 생성 시 private/user_id 옵션 활용)
+   - 특정 역할 이름(예: "비활성", "신입")은 서버의 임의 문자열이므로 get_members_by_role의 role_name으로 처리할 수 있습니다.
+   - 실행 시점에 사용자가 직접 입력하는 값(메시지 내용, 대상 유저, 역할, 채널, 채널명, 별명, 사유, 개수, 시간 등)은 Discord 슬래시 명령어 인자로 자동 생성됩니다. 따라서 "사용자가 입력한 메시지를 전송", "입력한 이름으로 채널 생성" 같은 요청은 can_build=true입니다. (예: send_channel_message, send_dm, create_text_channel 등)
+3. 단어 하나만 겹친다고 관련 없는 조회 Tool(예: get_members_by_role, send_channel_message)을 억지로 고르지 마세요.
+   - 특히 기존 객체의 속성·권한을 통째로 복사/복제해야 하는 요청은, 단순히 생성 Tool만 있다면 핵심 기능이 빠진 것이므로 can_build=false입니다.
+4. 요청의 핵심 동작이 Allowed Tools에 없을 때만:
+   - can_build=false
+   - missing_capabilities에 빠진 기능을 한국어로 짧게 나열 (예: ["기존 역할의 권한 복제 기능"], ["음악 재생 기능"])
+   - matched_tools=[]
+   - role_summary에 지원하지 않는 이유를 한국어로 친절히 안내
+5. 요청이 Discord 봇 기능과 무관하면(예: 잡담, 점심 추천) can_build=false, matched_tools=[], missing_capabilities=[]로 응답하세요.
+6. request_user_approval은 서버가 고위험 Tool 감지 시 자동으로 추가하므로 matched_tools에 넣지 마세요.
+7. 조회(get_*)만 요청된 경우 결과를 출력하기 위해 send_channel_message를 함께 고를 수 있습니다.
+8. 반드시 아래 JSON 객체 하나만 출력하세요.
+
+출력 형식:
+{
+  "can_build": true,
+  "matched_tools": [
+    {"name": "tool_name", "reason": "이 Tool이 필요한 이유 (한국어 한 줄)"}
+  ],
+  "missing_capabilities": [],
+  "role_summary": "이 스킬이 수행할 역할을 한국어로 자연스럽게 한 줄 요약"
+}"""
 
 # 허용 Tool별 한국어/영문 매칭 키워드
 TOOL_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -126,13 +168,62 @@ def find_relevant_tools(
     return matched
 
 
-def plan_tools_for_request(
+def _parse_json_object(content: Optional[str]) -> Optional[dict[str, Any]]:
+    text = (content or '').strip()
+    fence = _CODE_FENCE.match(text)
+    if fence:
+        text = fence.group(1).strip()
+    candidates = [text]
+    start, end = text.find('{'), text.rfind('}')
+    if 0 <= start < end and (start, end) != (0, len(text) - 1):
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _build_tools_digest(allowed_tools: list[dict[str, Any]]) -> str:
+    compact = [
+        {
+            'name': t['name'],
+            'risk': t.get('risk', 'read'),
+            'description': t.get('description', ''),
+            'params': list(((t.get('parameters') or {}).get('properties') or {}).keys()),
+        }
+        for t in allowed_tools
+        if t.get('name') != 'request_user_approval'
+    ]
+    return json.dumps(compact, ensure_ascii=False)
+
+
+def _finalize_plan_result(
     prompt: str,
+    matched: list[dict[str, Any]],
+    missing: list[str],
     allowed_tools: list[dict[str, Any]],
+    *,
+    can_build: bool,
+    role_summary: str,
+    planner_source: str,
 ) -> dict[str, Any]:
-    """요청 분석 결과(매칭 Tool, 수행 역할 요약, 미지원 기능, 승인 필요 여부)를 반환합니다."""
-    matched = find_relevant_tools(prompt, allowed_tools)
-    missing = detect_missing_capabilities(prompt)
+    # 고위험 작업이 포함됐으면 request_user_approval을 계획에 명시 (결정론적 안전 보장)
+    if any(m['risk'] == 'high' for m in matched) and not any(
+        m['name'] == 'request_user_approval' for m in matched
+    ):
+        approval_tool = next((t for t in allowed_tools if t['name'] == 'request_user_approval'), None)
+        if approval_tool:
+            matched.append({
+                'name': 'request_user_approval',
+                'risk': 'read',
+                'risk_label': '승인 게이트 (자동 삽입)',
+                'description': approval_tool.get('description', ''),
+                'reason': '고위험 작업 실행 전 사용자 확인을 받기 위해 자동 추가됨',
+            })
 
     risks = {m['risk'] for m in matched}
     if 'high' in risks:
@@ -143,36 +234,164 @@ def plan_tools_for_request(
         risk_level = 'low'
 
     requires_approval = risk_level == 'high'
+    final_can_build = bool(can_build) and bool(matched) and not missing
 
-    # 핵심 기능이 명백히 미지원이고, 대체 실행 Tool도 전혀 없으면 생성 불가 안내
-    can_build = bool(matched) and not missing
-    if missing and matched:
-        role_summary = (
-            f"요청하신 작업에 필요한 {', '.join(missing)}이(가) 현재 지원 범위에 없습니다. "
-            '일부 기능만으로는 요청을 온전히 처리할 수 없어 생성을 보류했습니다.'
-        )
-    elif missing:
-        role_summary = (
-            f"현재 지원하지 않는 기능({', '.join(missing)})이 포함되어 있어 명령어를 만들 수 없습니다."
-        )
-    elif not matched:
-        role_summary = (
-            '요청에 맞는 허용 Tool을 찾지 못했습니다. '
-            '멤버/역할/채널 조회, 채널·스레드·역할 생성, 메시지·DM 전송/고정/정리, 별명 변경, 타임아웃, 강퇴·차단 중심으로 다시 설명해 주세요.'
-        )
-    else:
-        tool_descs = ' → '.join(
-            m['description'] for m in matched if m['name'] != 'request_user_approval'
-        )
-        approval_note = ' (실행 전 관리자 승인 단계 자동 포함)' if requires_approval else ''
-        role_summary = f'이 스킬은 다음 역할을 수행합니다: {tool_descs}{approval_note}'
+    summary = (role_summary or '').strip()
+    if not summary:
+        if missing and matched:
+            summary = (
+                f"요청하신 작업에 필요한 {', '.join(missing)}이(가) 현재 지원 범위에 없습니다. "
+                '일부 기능만으로는 요청을 온전히 처리할 수 없어 생성을 보류했습니다.'
+            )
+        elif missing:
+            summary = (
+                f"현재 지원하지 않는 기능({', '.join(missing)})이 포함되어 있어 명령어를 만들 수 없습니다."
+            )
+        elif not matched:
+            summary = (
+                '요청에 맞는 허용 Tool을 찾지 못했습니다. '
+                '멤버/역할/채널 조회, 채널·스레드·역할 생성, 메시지·DM 전송/고정/정리, 별명 변경, 타임아웃, 강퇴·차단 중심으로 다시 설명해 주세요.'
+            )
+        else:
+            tool_descs = ' → '.join(
+                m['description'] for m in matched if m['name'] != 'request_user_approval'
+            )
+            approval_note = ' (실행 전 관리자 승인 단계 자동 포함)' if requires_approval else ''
+            summary = f'이 스킬은 다음 역할을 수행합니다: {tool_descs}{approval_note}'
+    elif final_can_build and requires_approval and '승인' not in summary:
+        summary = f'{summary} (실행 전 관리자 승인 단계 자동 포함)'
 
     return {
         'prompt': prompt,
-        'can_build': can_build,
-        'role_summary': role_summary,
+        'can_build': final_can_build,
+        'role_summary': summary,
         'matched_tools': matched,
         'missing_capabilities': missing,
         'risk_level': risk_level,
         'requires_approval': requires_approval,
+        'planner_source': planner_source,
     }
+
+
+def _plan_tools_with_llm(
+    prompt: str,
+    allowed_tools: list[dict[str, Any]],
+    *,
+    api_key: str,
+    base_url: Optional[str] = None,
+    model: str = DEFAULT_PLANNER_MODEL,
+) -> Optional[dict[str, Any]]:
+    client = create_openai_client(api_key=api_key, base_url=base_url)
+    response = client.chat.completions.create(
+        model=model,
+        response_format={'type': 'json_object'},
+        temperature=0.0,
+        max_tokens=PLANNER_MAX_TOKENS,
+        timeout=PLANNER_TIMEOUT_SEC,
+        messages=[
+            {
+                'role': 'system',
+                'content': f'{PLANNER_SYSTEM_PROMPT}\n\nAllowed Tools:\n{_build_tools_digest(allowed_tools)}',
+            },
+            {'role': 'user', 'content': prompt},
+        ],
+    )
+    content = response.choices[0].message.content if response.choices else None
+    parsed = _parse_json_object(content)
+    if parsed is None:
+        return None
+
+    allowed_by_name = {
+        t['name']: t for t in allowed_tools if t.get('name') != 'request_user_approval'
+    }
+    matched: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_matched = parsed.get('matched_tools')
+    if isinstance(raw_matched, list):
+        for entry in raw_matched:
+            if isinstance(entry, str):
+                name, reason = entry.strip(), 'AI가 요청 의도에 맞는 Tool로 선택함'
+            elif isinstance(entry, dict):
+                name = str(entry.get('name') or '').strip()
+                reason = str(entry.get('reason') or '').strip() or 'AI가 요청 의도에 맞는 Tool로 선택함'
+            else:
+                continue
+            if name not in allowed_by_name or name in seen:
+                continue
+            seen.add(name)
+            tool = allowed_by_name[name]
+            risk = tool.get('risk', 'read')
+            matched.append({
+                'name': name,
+                'risk': risk,
+                'risk_label': RISK_LABELS.get(risk, risk),
+                'description': tool.get('description', ''),
+                'reason': reason[:160],
+            })
+
+    missing = [
+        str(item).strip()[:160]
+        for item in (parsed.get('missing_capabilities') or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    can_build = bool(parsed.get('can_build')) and bool(matched) and not missing
+    role_summary = str(parsed.get('role_summary') or '').strip()
+
+    return _finalize_plan_result(
+        prompt,
+        matched,
+        missing,
+        allowed_tools,
+        can_build=can_build,
+        role_summary=role_summary,
+        planner_source='llm',
+    )
+
+
+def _plan_tools_with_keywords(
+    prompt: str,
+    allowed_tools: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """API 키 미설정 또는 LLM 실패 시 사용하는 키워드 기반 fallback 플래너."""
+    matched = find_relevant_tools(prompt, allowed_tools)
+    missing = detect_missing_capabilities(prompt)
+    return _finalize_plan_result(
+        prompt,
+        matched,
+        missing,
+        allowed_tools,
+        can_build=bool(matched) and not missing,
+        role_summary='',
+        planner_source='fallback',
+    )
+
+
+def plan_tools_for_request(
+    prompt: str,
+    allowed_tools: list[dict[str, Any]],
+    *,
+    api_key: str = '',
+    base_url: Optional[str] = None,
+    model: str = DEFAULT_PLANNER_MODEL,
+) -> dict[str, Any]:
+    """요청 분석 결과(매칭 Tool, 수행 역할 요약, 미지원 기능, 승인 필요 여부)를 반환합니다.
+
+    api_key가 설정되어 있으면 경량 LLM(기본 gpt-4o-mini)으로 의도를 먼저 판단하고,
+    키가 없거나 호출/파싱에 실패하면 키워드 기반 fallback으로 안전하게 응답합니다.
+    """
+    if api_key:
+        try:
+            planned = _plan_tools_with_llm(
+                prompt,
+                allowed_tools,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+            )
+            if planned is not None:
+                return planned
+            logger.warning('LLM tool planner returned unparseable JSON; falling back to keyword planner.')
+        except Exception as exc:  # 네트워크/인증/타임아웃 시 fallback
+            logger.warning('LLM tool planner failed (%s); falling back to keyword planner.', exc)
+
+    return _plan_tools_with_keywords(prompt, allowed_tools)
