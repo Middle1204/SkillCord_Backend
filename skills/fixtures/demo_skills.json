@@ -1,0 +1,106 @@
+[
+  {
+    "model": "skills.skill",
+    "pk": 9001,
+    "fields": {
+      "author": null,
+      "category": 2,
+      "name": "demo_recent_joiners",
+      "description": "2026-12-01 이후 가입한 멤버 목록을 채널에 보여줍니다 (시연용)",
+      "tags": [
+        "가입일",
+        "신규",
+        "멤버",
+        "시연"
+      ],
+      "steps": [
+        {
+          "order": 1,
+          "tool": "filter_members_by_join_date",
+          "args": {
+            "after": "2026-12-01"
+          }
+        },
+        {
+          "order": 2,
+          "tool": "send_channel_message",
+          "args": {
+            "content": "2026-12-01 이후 가입한 멤버입니다.",
+            "summary": true
+          }
+        }
+      ],
+      "required_tools": [
+        "filter_members_by_join_date",
+        "send_channel_message"
+      ],
+      "risk_level": "medium",
+      "source_type": "ai_generated",
+      "is_executable": true,
+      "source_url": null,
+      "avg_rating": "0.00",
+      "view_count": 0,
+      "use_count": 0,
+      "status": "active",
+      "version": 1,
+      "created_at": "2026-12-22T00:00:00Z",
+      "updated_at": "2026-12-22T00:00:00Z"
+    }
+  },
+  {
+    "model": "skills.skill",
+    "pk": 9002,
+    "fields": {
+      "author": null,
+      "category": 2,
+      "name": "demo_role_recent_joiners",
+      "description": "선택한 역할을 가진 멤버 중 2026-12-01 이후 가입한 멤버 목록을 채널에 보여줍니다 (시연용)",
+      "tags": [
+        "가입일",
+        "역할",
+        "멤버",
+        "시연"
+      ],
+      "steps": [
+        {
+          "order": 1,
+          "tool": "get_members_by_role",
+          "args": {
+            "role_name": "대상역할"
+          }
+        },
+        {
+          "order": 2,
+          "tool": "filter_members_by_join_date",
+          "args": {
+            "after": "2026-12-01"
+          }
+        },
+        {
+          "order": 3,
+          "tool": "send_channel_message",
+          "args": {
+            "content": "선택한 역할 중 2026-12-01 이후 가입한 멤버입니다.",
+            "summary": true
+          }
+        }
+      ],
+      "required_tools": [
+        "get_members_by_role",
+        "filter_members_by_join_date",
+        "send_channel_message"
+      ],
+      "risk_level": "medium",
+      "source_type": "ai_generated",
+      "is_executable": true,
+      "source_url": null,
+      "avg_rating": "0.00",
+      "view_count": 0,
+      "use_count": 0,
+      "status": "active",
+      "version": 1,
+      "created_at": "2026-12-22T00:00:00Z",
+      "updated_at": "2026-12-22T00:00:00Z"
+    }
+  }
+]

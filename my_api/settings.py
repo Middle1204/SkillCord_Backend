@@ -165,3 +165,11 @@ DEFAULT_GMS_BASE_URL = 'https://gms.ssafy.io/gmsapi/api.openai.com/v1'
 OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', '').strip() or (
     DEFAULT_GMS_BASE_URL if GMS_KEY and not OPENAI_API_KEY else ''
 )
+
+# Discord OAuth2 (Login + Manageable Guilds)
+DISCORD_CLIENT_ID = os.getenv('DISCORD_CLIENT_ID', '').strip()
+DISCORD_CLIENT_SECRET = os.getenv('DISCORD_CLIENT_SECRET', '').strip()
+DISCORD_REDIRECT_URI = os.getenv(
+    'DISCORD_REDIRECT_URI',
+    'http://127.0.0.1:5173/auth/discord/callback',
+).strip()
