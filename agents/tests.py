@@ -137,9 +137,18 @@ class AgentsApiTests(APITestCase):
         self.assertIn('request_user_approval', tool_names)
         self.assertIn('similar_skills', ok_res.data)
 
-        unsupported_res = self.client.post(
+        channel_res = self.client.post(
             '/api/agents/plan-skill/',
             {'prompt': '특정 유저용 채팅방이 생성되게 하는 스킬 만들어줘'},
+            format='json',
+        )
+        self.assertEqual(channel_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(channel_res.data['can_build'])
+        self.assertIn('create_text_channel', [t['name'] for t in channel_res.data['matched_tools']])
+
+        unsupported_res = self.client.post(
+            '/api/agents/plan-skill/',
+            {'prompt': '유튜브 음악 재생하는 스킬 만들어줘'},
             format='json',
         )
         self.assertEqual(unsupported_res.status_code, status.HTTP_200_OK)

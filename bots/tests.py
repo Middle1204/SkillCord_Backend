@@ -8,7 +8,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from bots.crypto import decrypt_bot_token
-from bots.executor import execute_skill_steps, sanitize_command_name
+from bots.executor import execute_skill_steps, infer_slash_params, sanitize_command_name
 from bots.models import Bot, BotExecutionLog
 from skills.models import Category, Skill
 
@@ -108,7 +108,8 @@ class BotsSecurityAndApiTests(APITestCase):
         self.assertEqual(toggle_res.data['effective_command_name'], 'role_check')
 
     def test_sanitize_command_name_and_executor_with_approval(self):
-        self.assertEqual(sanitize_command_name('한글스킬', fallback_id=7), 'skill_7')
+        self.assertEqual(sanitize_command_name('한글스킬', fallback_id=7), '한글스킬')
+        self.assertEqual(sanitize_command_name('!!!', fallback_id=7), 'skill_7')
         self.assertEqual(sanitize_command_name('Kick Inactive!!'), 'kick_inactive')
 
         role = MagicMock()
@@ -388,6 +389,155 @@ class BotsSecurityAndApiTests(APITestCase):
         ], approve=False)
         self.assertEqual(res.status, 'cancelled')
         self.approval.assert_awaited_once()
+
+    def test_infer_slash_params_for_dynamic_arguments(self):
+        # assign_role with placeholder role and fixed user_id -> role only
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'assign_role', 'args': {'role_name': '대상역할', 'user_id': '123456789012345678'}},
+            ]),
+            ['role'],
+        )
+        # assign_role with no prior member source and blank user_id -> member + role
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'assign_role', 'args': {'role_name': '대상역할'}},
+            ]),
+            ['member', 'role'],
+        )
+        # private text channel -> member
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'create_text_channel', 'args': {'name': '비밀방', 'private': True}},
+            ]),
+            ['member'],
+        )
+        # explicit placeholder channel_id -> channel
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'send_channel_message', 'args': {'channel_id': '대상채널ID', 'content': '안녕'}},
+            ]),
+            ['channel'],
+        )
+        # fixed role source -> kick_member requires no slash args
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'get_members_by_role', 'args': {'role_name': '휴면'}},
+                {'order': 2, 'tool': 'kick_member', 'args': {'reason': '정리'}},
+            ]),
+            [],
+        )
+        # placeholder role source -> kick_member only asks for role
+        self.assertEqual(
+            infer_slash_params([
+                {'order': 1, 'tool': 'get_members_by_role', 'args': {'role_name': '대상역할'}},
+                {'order': 2, 'tool': 'kick_member', 'args': {'reason': '정리'}},
+            ]),
+            ['role'],
+        )
+
+    def test_rename_installed_command_and_korean_collision_rules(self):
+        from bots.discord_runtime import _db_rename_installed_command
+        from bots.models import BotInstalledSkill
+
+        bot = Bot.objects.create(owner=self.owner, name='RenameBot')
+        other_skill = Skill.objects.create(
+            category=self.category,
+            name='other_skill',
+            description='다른 스킬',
+            steps=[{'order': 1, 'tool': 'get_roles', 'args': {}}],
+            required_tools=['get_roles'],
+            is_executable=True,
+        )
+        BotInstalledSkill.objects.create(
+            bot=bot,
+            skill=self.skill,
+            command_name='역할추가',
+            is_enabled=True,
+        )
+        BotInstalledSkill.objects.create(
+            bot=bot,
+            skill=other_skill,
+            command_name='기존명령',
+            is_enabled=True,
+        )
+
+        # 예약어 거절
+        with self.assertRaises(ValueError):
+            _db_rename_installed_command(bot.id, '역할추가', 'skills')
+        with self.assertRaises(ValueError):
+            _db_rename_installed_command(bot.id, '역할추가', 'rename_command')
+
+        # 충돌 거절
+        with self.assertRaises(ValueError):
+            _db_rename_installed_command(bot.id, '역할추가', '기존명령')
+
+        # 없는 명령어 거절
+        with self.assertRaises(ValueError):
+            _db_rename_installed_command(bot.id, '없는명령', '새명령')
+
+        # 정상 한글 변경
+        changed = _db_rename_installed_command(bot.id, '/역할추가', '/역할패널')
+        self.assertEqual(changed['old_name'], '역할추가')
+        self.assertEqual(changed['new_name'], '역할패널')
+        refreshed = BotInstalledSkill.objects.get(bot=bot, skill=self.skill)
+        self.assertEqual(refreshed.command_name, '역할패널')
+
+    def test_sync_commands_binds_typed_korean_role_slash_arg(self):
+        import discord
+        from bots.discord_runtime import SkillCordBot
+        from bots.models import BotInstalledSkill
+
+        role_skill = Skill.objects.create(
+            category=self.category,
+            name='역할추가',
+            description='역할 멤버에게 역할 부여',
+            steps=[{'order': 1, 'tool': 'assign_role', 'args': {'role_name': '대상역할', 'user_id': '123456789012345678'}}],
+            required_tools=['assign_role'],
+            is_executable=True,
+        )
+        bot = Bot.objects.create(owner=self.owner, name='TypedCmdBot')
+        BotInstalledSkill.objects.create(
+            bot=bot,
+            skill=role_skill,
+            command_name='역할추가',
+            is_enabled=True,
+        )
+        client = SkillCordBot(
+            bot_id=bot.id,
+            owner_discord_id='',
+            target_guild_id='',
+            intents=discord.Intents.default(),
+        )
+        client.tree.sync = AsyncMock()
+        synced = async_to_sync(client.sync_commands)()
+        self.assertIn('역할추가', synced)
+        self.assertIn('rename_command', synced)
+
+        cmd = client.tree.get_command('역할추가')
+        self.assertIsNotNone(cmd)
+        param_names = [p.name for p in cmd.parameters]
+        self.assertEqual(param_names, ['role'])
+        self.assertEqual(cmd.parameters[0].type, discord.AppCommandOptionType.role)
+
+        # 콜백 실행 시 선택한 Role의 name이 custom_config에 주입되는지 검증
+        fake_role = MagicMock(spec=discord.Role)
+        fake_role.name = '신입회원'
+        interaction = MagicMock(spec=discord.Interaction)
+        interaction.user = MagicMock(id=99, display_name='Admin')
+        interaction.guild = MagicMock()
+        interaction.channel = MagicMock()
+        interaction.response = MagicMock(defer=AsyncMock())
+        interaction.followup = MagicMock(send=AsyncMock())
+
+        with patch.object(
+            client,
+            'run_steps_with_channel_approval',
+            new=AsyncMock(return_value=MagicMock(status='success', summary='완료')),
+        ) as mock_run:
+            async_to_sync(cmd.callback)(interaction, fake_role)
+            mock_run.assert_awaited_once()
+            self.assertEqual(mock_run.await_args.kwargs['custom_config']['role_name'], '신입회원')
 
     def _encrypt(self, raw: str) -> str:
         from bots.crypto import encrypt_bot_token

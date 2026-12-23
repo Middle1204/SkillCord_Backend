@@ -1,4 +1,4 @@
-"""tool_planner 단위 테스트."""
+"""tool_planner 단위 테스트 (27종 Tool 기준)."""
 
 import unittest
 
@@ -26,11 +26,17 @@ class ToolPlannerTests(unittest.TestCase):
         self.assertIn('get_roles', names)
         self.assertIn('send_channel_message', names)
 
-    def test_detects_missing_channel_creation_capability(self):
+    def test_private_user_chatroom_is_now_buildable(self):
         plan = plan_tools_for_request('특정 유저용 채팅방이 생성되게 하는 스킬 만들어줘', ALLOWED_TOOLS)
+        self.assertTrue(plan['can_build'])
+        names = [t['name'] for t in plan['matched_tools']]
+        self.assertIn('create_text_channel', names)
+        self.assertEqual(plan['missing_capabilities'], [])
+
+    def test_detects_truly_unsupported_capability(self):
+        plan = plan_tools_for_request('유튜브 음악 재생하는 스킬 만들어줘', ALLOWED_TOOLS)
         self.assertFalse(plan['can_build'])
-        self.assertTrue(any('채널 생성' in m for m in plan['missing_capabilities']))
-        self.assertIn('지원', plan['role_summary'])
+        self.assertTrue(any('음악' in m for m in plan['missing_capabilities']))
 
     def test_unmatched_request_cannot_build(self):
         plan = plan_tools_for_request('오늘 점심 메뉴 추천해줘', ALLOWED_TOOLS)

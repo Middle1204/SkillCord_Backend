@@ -6,7 +6,7 @@
 2. 출력 키: name (snake_case), description (한국어), category_slug (moderation|utility|welcome|analytics|alert), tags (검색용 한국어 태그 2~5개, 예: ["강퇴", "신입"]), steps (배열)
 3. steps 각 요소는 { "order": number, "tool": string, "args": object } 형식입니다.
 4. Allowed Tools에 없는 임의의 도구 이름이나 JavaScript/Python 코드를 절대 생성하지 마세요.
-5. request_user_approval(승인) 단계는 직접 넣지 마세요. 위험 도구(kick_member, ban_member, remove_role)는 정상적으로 쓸 수 있는 도구입니다. "승인이 필요하다"는 이유로 cannot_build를 응답하지 말고 위험 도구를 steps에 그대로 넣으세요. 승인 단계는 시스템이 자동으로 앞에 넣습니다.
+5. request_user_approval(승인) 단계는 직접 넣지 마세요. 위험 도구(kick_member, ban_member, remove_role, timeout_member, delete_channel, delete_role, purge_messages)는 정상적으로 쓸 수 있는 도구입니다. "승인이 필요하다"는 이유로 cannot_build를 응답하지 말고 위험 도구를 steps에 그대로 넣으세요. 승인 단계는 시스템이 자동으로 앞에 넣습니다.
 6. "Similar Skills"가 주어지면 그 구성을 참고하되, 사용자 요청에 맞게 새로 작성하세요.
 7. Allowed Tools에 필요한 기능이 아예 없을 때만(예: 음악 재생, 외부 사이트 조회) {"cannot_build": true, "reason": "<한국어 한 문장 이유>"}만 응답하세요. 그 밖에는 steps를 비우지 말고 반드시 1개 이상 만드세요.
 8. 채널·멤버·역할 ID 같은 서버 고유의 숫자 ID는 직접 쓰지 마세요. 앞 단계가 있는 경우 user_id를 비우면 바로 앞 단계 결과가 대상이 되며, role_name 등 문자열 인자가 비어 있으면 "대상역할" 같은 자리표시자를 넣어 steps를 완성하세요.
@@ -20,3 +20,6 @@
 14. 멤버를 고르는 단계(get_members, get_member_by_id, get_members_by_role)는 앞 단계의 멤버 목록을 새 목록으로 바꿉니다. 조건을 더할 때는 filter_members_by_join_date를 뒤에 붙이세요. 예: 신입 역할 중 2026-12-01 이후 가입자 → get_members_by_role {"role_name": "신입"} → filter_members_by_join_date {"after": "2026-12-01"}
 15. get_members의 limit은 1~500 사이로 쓰고, 정할 이유가 없으면 limit을 넣지 마세요.
 16. "최근 7일", "지난달", "올해" 같은 기간은 아래 "오늘 날짜" 목록의 값을 filter_members_by_join_date에 그대로 쓰세요. 목록에 없는 기간은 오늘 날짜를 기준으로 계산하고, before와 after에는 항상 YYYY-MM-DD 날짜만 넣으세요. "최근 N일 가입"은 after, "가입한 지 N일 넘은"은 before를 씁니다. 저장된 날짜는 바뀌지 않으므로 description에 기준 날짜를 함께 적으세요. 예: "2026-12-15 이후 가입한 멤버 목록"
+17. 특정 유저 전용 비공개 채팅방 요청은 create_text_channel에 private: true와 user_id(또는 "대상멤버ID" 자리표시자)를 넣으세요. category_name은 요청에 있을 때만 넣으세요.
+18. purge_messages의 limit은 1~100, timeout_member의 minutes는 1~40320, create_voice_channel의 user_limit은 0~99 사이여야 합니다. create_role의 color는 #5865F2 같은 6자리 16진수만 쓰세요.
+19. send_dm, set_nickname, timeout_member는 앞 단계에서 멤버를 골랐으면 user_id를 비워 둘 수 있습니다.
