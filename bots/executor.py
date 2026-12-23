@@ -15,6 +15,8 @@ import discord
 KST = timezone(timedelta(hours=9))
 PLACEHOLDER_VALUES = {'', '대상역할', '대상멤버ID', '대상채널ID'}
 MAX_DESTRUCTIVE_TARGETS = 25
+# 멤버를 대상으로 하는 위험 Tool. 대상이 0명이면 승인을 요청하지 않는다
+DESTRUCTIVE_TOOLS = {'kick_member', 'ban_member', 'remove_role'}
 
 ApprovalCallback = Callable[[str, dict[str, Any]], Awaitable[bool]]
 
@@ -107,6 +109,19 @@ async def _resolve_target_members(
     return list(ctx.get('members') or [])
 
 
+def _has_no_target(
+    steps: list[dict[str, Any]],
+    tool_name: str,
+    config: dict[str, Any],
+    ctx: dict[str, Any],
+) -> bool:
+    """승인 단계 뒤의 위험 Tool이 대상 없이 실행될 상황인지 본다."""
+    step = next((s for s in steps if s.get('tool') == tool_name), None)
+    if tool_name not in DESTRUCTIVE_TOOLS or step is None or ctx['members']:
+        return False
+    return _is_placeholder(_merge_custom_config(tool_name, step.get('args') or {}, config).get('user_id'))
+
+
 async def _resolve_text_channel(guild: Any, current_channel: Any, args: dict[str, Any]) -> Any:
     raw_cid = str(args.get('channel_id') or '').strip()
     if raw_cid and raw_cid.isdigit():
@@ -172,7 +187,8 @@ async def execute_skill_steps(
 
     config = custom_config or {}
     sorted_steps = sorted(steps or [], key=lambda s: s.get('order', 0))
-    ctx: dict[str, Any] = {'members': [], 'roles': []}
+    # members가 None이면 조회 전, []이면 조회했지만 0명 (0명을 서버 전체로 바꾸면 안 된다)
+    ctx: dict[str, Any] = {'members': None, 'roles': []}
     step_results: list[dict[str, Any]] = []
     requires_approval = False
 
@@ -214,7 +230,9 @@ async def execute_skill_steps(
                 detail = f'"{role.name}" 역할 멤버 {len(members)}명 조회'
 
             elif tool_name == 'filter_members_by_join_date':
-                source_members = ctx['members'] or await _fetch_guild_members(guild, limit=250)
+                source_members = ctx['members']
+                if source_members is None:
+                    source_members = await _fetch_guild_members(guild, limit=250)
                 before_dt = _parse_date(args['before']) if args.get('before') else None
                 after_dt = _parse_date(args['after']) if args.get('after') else None
                 filtered = []
@@ -245,7 +263,8 @@ async def execute_skill_steps(
             elif tool_name == 'request_user_approval':
                 requires_approval = True
                 action = str(args.get('action') or 'high_risk_action')
-                if approval_callback is not None:
+                no_target = _has_no_target(sorted_steps[idx:], action, config, ctx)
+                if approval_callback is not None and not no_target:
                     approved = await approval_callback(action, ctx)
                     if not approved:
                         step_results.append({
@@ -260,7 +279,7 @@ async def execute_skill_steps(
                             summary=f'고위험 작업({action}) 승인이 취소되었거나 시간 초과되어 중단했습니다.',
                             step_results=step_results,
                         )
-                detail = f'{action} 실행 승인 완료'
+                detail = '대상 멤버가 없어 승인 요청 생략' if no_target else f'{action} 실행 승인 완료'
 
             elif tool_name == 'assign_role':
                 role_name = str(args.get('role_name') or '').strip()
@@ -280,7 +299,10 @@ async def execute_skill_steps(
                 targets = await _resolve_target_members(guild, args, ctx)
                 for member in targets:
                     await member.remove_roles(role, reason='SkillCord 자동 역할 제거')
-                detail = f'{len(targets)}명에게서 "{role.name}" 역할 제거'
+                detail = (
+                    f'{len(targets)}명에게서 "{role.name}" 역할 제거' if targets
+                    else '대상 멤버가 없어 역할을 제거하지 않았습니다'
+                )
 
             elif tool_name == 'kick_member':
                 reason = str(args.get('reason') or 'SkillCord Skill 실행').strip()
@@ -289,7 +311,7 @@ async def execute_skill_steps(
                     raise ValueError(f'안전 제한 초과: 한 번에 최대 {MAX_DESTRUCTIVE_TARGETS}명까지만 강퇴할 수 있습니다.')
                 for member in targets:
                     await member.kick(reason=reason)
-                detail = f'멤버 {len(targets)}명 강퇴 완료'
+                detail = f'멤버 {len(targets)}명 강퇴 완료' if targets else '대상 멤버가 없어 강퇴하지 않았습니다'
 
             elif tool_name == 'ban_member':
                 reason = str(args.get('reason') or 'SkillCord Skill 실행').strip()
@@ -298,7 +320,7 @@ async def execute_skill_steps(
                     raise ValueError(f'안전 제한 초과: 한 번에 최대 {MAX_DESTRUCTIVE_TARGETS}명까지만 차단할 수 있습니다.')
                 for member in targets:
                     await member.ban(reason=reason)
-                detail = f'멤버 {len(targets)}명 차단 완료'
+                detail = f'멤버 {len(targets)}명 차단 완료' if targets else '대상 멤버가 없어 차단하지 않았습니다'
 
             else:
                 raise ValueError(f'허용되지 않은 Tool입니다: {tool_name}')

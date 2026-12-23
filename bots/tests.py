@@ -327,6 +327,68 @@ class BotsSecurityAndApiTests(APITestCase):
         self.assertNotIn('BeforeKST', sent_text)
         self.assertNotIn('EndKST', sent_text)
 
+    def _run_on_empty_role(self, steps, approve=True):
+        """아무도 없는 Bye 역할과 12월 가입자 1명이 있는 서버에서 실행한다."""
+        from datetime import datetime, timezone
+
+        role = MagicMock(members=[])
+        role.name = 'Bye'
+        self.bystander = MagicMock(display_name='Bystander', roles=[], joined_at=datetime(2026, 12, 10, tzinfo=timezone.utc))
+        for method in ('kick', 'ban', 'add_roles', 'remove_roles'):
+            setattr(self.bystander, method, AsyncMock())
+        self.approval = AsyncMock(return_value=approve)
+        return async_to_sync(execute_skill_steps)(
+            guild=MagicMock(roles=[role], members=[self.bystander, MagicMock(joined_at=None, roles=[])]),
+            channel=None,
+            steps=[{'order': i, 'tool': tool, 'args': args} for i, (tool, args) in enumerate(steps, start=1)],
+            approval_callback=self.approval,
+        )
+
+    def test_empty_role_with_join_date_does_not_target_other_members(self):
+        for tool, args, method in (
+            ('kick_member', {}, 'kick'),
+            ('ban_member', {}, 'ban'),
+            ('remove_role', {'role_name': 'Bye'}, 'remove_roles'),
+            ('assign_role', {'role_name': 'Bye'}, 'add_roles'),
+        ):
+            with self.subTest(tool=tool):
+                steps = [
+                    ('get_members_by_role', {'role_name': 'Bye'}),
+                    ('filter_members_by_join_date', {'after': '2026-12-01'}),
+                ]
+                if tool != 'assign_role':
+                    steps.append(('request_user_approval', {'action': tool}))
+                res = self._run_on_empty_role([*steps, (tool, args)])
+                self.assertEqual(res.status, 'success')
+                getattr(self.bystander, method).assert_not_awaited()
+                self.approval.assert_not_awaited()
+
+    def test_no_target_message_and_approval_skipped(self):
+        res = self._run_on_empty_role([
+            ('get_members_by_role', {'role_name': 'Bye'}),
+            ('request_user_approval', {'action': 'kick_member'}),
+            ('kick_member', {}),
+        ])
+        self.assertIn('대상 멤버가 없어 강퇴하지 않았습니다', res.summary)
+        self.approval.assert_not_awaited()
+
+    def test_join_date_filter_without_lookup_still_uses_all_members(self):
+        res = self._run_on_empty_role([
+            ('filter_members_by_join_date', {'after': '2026-12-01'}),
+            ('request_user_approval', {'action': 'kick_member'}),
+            ('kick_member', {}),
+        ], approve=False)
+        self.assertEqual(res.status, 'cancelled')
+        self.approval.assert_awaited_once()
+
+    def test_explicit_user_id_still_requests_approval(self):
+        res = self._run_on_empty_role([
+            ('request_user_approval', {'action': 'kick_member'}),
+            ('kick_member', {'user_id': '123456789012345678'}),
+        ], approve=False)
+        self.assertEqual(res.status, 'cancelled')
+        self.approval.assert_awaited_once()
+
     def _encrypt(self, raw: str) -> str:
         from bots.crypto import encrypt_bot_token
         return encrypt_bot_token(raw)
