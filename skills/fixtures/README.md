@@ -9,3 +9,15 @@ python manage.py loaddata skills.json
 ```
 
 출처와 라이선스는 [`data_pipeline/README.md`](../../data_pipeline/README.md)에 있습니다.
+
+## 시연용 Skill (`demo_skills.json`)
+
+가입일 필터를 보여주려고 직접 만든 Skill 2건입니다. 수집 데이터가 아니라서 파일을 나눴고, 번호(9001~)도 겹치지 않습니다.
+`skills.json`을 먼저 넣은 뒤 실행하세요.
+
+```bash
+python manage.py loaddata demo_skills.json
+```
+
+- `demo_recent_joiners`: 2026-12-01 이후 가입한 멤버 목록
+- `demo_role_recent_joiners`: 선택한 역할 + 2026-12-01 이후 가입 (장착할 때 역할 이름을 설정해야 합니다)
