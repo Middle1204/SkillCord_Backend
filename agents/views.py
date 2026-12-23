@@ -4,7 +4,7 @@ from rest_framework.decorators import api_view, permission_classes, throttle_cla
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from ai_engine.contracts import ALLOWED_TOOLS
+from ai_engine.contracts import ALLOWED_TOOLS, HIGH_RISK_TOOLS
 from datetime import timedelta
 
 from django.utils import timezone
@@ -17,12 +17,13 @@ from ai_engine.skill_generator import (
     generate_skill,
 )
 from ai_engine.skill_validator import check_skill_for_publish, validate_skill
+from ai_engine.tool_planner import plan_tools_for_request
 from recommendations.services import build_recommendation_candidates
 from skills.models import Category, Skill
 from skills.serializers import SkillDetailSerializer
 
 from .models import AgentGenerationLog
-from .serializers import GenerateSkillRequestSerializer
+from .serializers import GenerateSkillRequestSerializer, PlanSkillRequestSerializer
 from .throttles import AgentGenerateThrottle
 
 PROMPT_SIMILAR_SKILLS = 5  # 생성 프롬프트에 넣는 수
@@ -61,6 +62,35 @@ def _find_similar_skills(prompt: str) -> list[dict]:
     ]
 
 
+def select_approved_tools(approved_names: list[str] | None) -> list[dict]:
+    """사용자 승인 Tool 목록에 맞춰 허용 Tool 부분집합을 구성합니다."""
+    if not approved_names:
+        return ALLOWED_TOOLS
+    chosen = {name for name in approved_names if isinstance(name, str)}
+    if chosen & HIGH_RISK_TOOLS:
+        chosen |= {'get_members_by_role', 'filter_members_by_join_date'}
+    subset = [t for t in ALLOWED_TOOLS if t['name'] in chosen]
+    return subset or ALLOWED_TOOLS
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def plan_skill_view(request):
+    """LLM 호출 전에 요청에 맞는 Tool을 먼저 탐색하고 수행 역할 계획을 반환합니다."""
+    serializer = PlanSkillRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    prompt = serializer.validated_data['prompt']
+    plan = plan_tools_for_request(prompt, ALLOWED_TOOLS)
+    similar_skills = _find_similar_skills(prompt)
+    return Response(
+        {
+            **plan,
+            'similar_skills': similar_skills[:SHOWN_SIMILAR_SKILLS],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 @throttle_classes([AgentGenerateThrottle])
@@ -70,12 +100,13 @@ def generate_skill_view(request):
     serializer.is_valid(raise_exception=True)
     prompt = serializer.validated_data['prompt']
     save_to_community = serializer.validated_data['save_to_community']
+    selected_tools = select_approved_tools(serializer.validated_data.get('approved_tools'))
 
     try:
         similar_skills = _find_similar_skills(prompt)
         draft = generate_skill(
             user_prompt=prompt,
-            allowed_tools=ALLOWED_TOOLS,
+            allowed_tools=selected_tools,
             api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
             base_url=settings.OPENAI_BASE_URL or None,
             similar_skills=similar_skills,

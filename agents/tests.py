@@ -114,3 +114,63 @@ class AgentsApiTests(APITestCase):
             format='json',
         )
         self.assertEqual(blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_plan_skill_api_returns_tools_and_detects_unsupported(self):
+        unauth = self.client.post(
+            '/api/agents/plan-skill/',
+            {'prompt': '역할 목록 보여줘'},
+            format='json',
+        )
+        self.assertEqual(unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.force_authenticate(user=self.user)
+        ok_res = self.client.post(
+            '/api/agents/plan-skill/',
+            {'prompt': '비활성 역할 멤버 강퇴 스킬 만들어줘'},
+            format='json',
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_res.data['can_build'])
+        self.assertTrue(ok_res.data['requires_approval'])
+        tool_names = [t['name'] for t in ok_res.data['matched_tools']]
+        self.assertIn('kick_member', tool_names)
+        self.assertIn('request_user_approval', tool_names)
+        self.assertIn('similar_skills', ok_res.data)
+
+        unsupported_res = self.client.post(
+            '/api/agents/plan-skill/',
+            {'prompt': '특정 유저용 채팅방이 생성되게 하는 스킬 만들어줘'},
+            format='json',
+        )
+        self.assertEqual(unsupported_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(unsupported_res.data['can_build'])
+        self.assertTrue(unsupported_res.data['missing_capabilities'])
+
+    @patch('agents.views.generate_skill')
+    def test_generate_skill_uses_approved_tools_with_safety_narrowing(self, mock_gen):
+        mock_gen.return_value = {
+            'name': 'kick_role_members',
+            'description': '역할 멤버 강퇴',
+            'category_slug': 'moderation',
+            'tags': ['강퇴'],
+            'steps': [
+                {'order': 1, 'tool': 'get_members_by_role', 'args': {'role_name': '비활성'}},
+                {'order': 2, 'tool': 'kick_member', 'args': {}},
+            ],
+            'token_usage': 10,
+        }
+        self.client.force_authenticate(user=self.user)
+        res = self.client.post(
+            '/api/agents/generate-skill/',
+            {
+                'prompt': '비활성 멤버 강퇴',
+                'approved_tools': ['kick_member'],
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        passed_names = {t['name'] for t in mock_gen.call_args.kwargs['allowed_tools']}
+        self.assertEqual(
+            passed_names,
+            {'kick_member', 'get_members_by_role', 'filter_members_by_join_date'},
+        )
