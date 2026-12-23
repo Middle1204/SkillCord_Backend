@@ -8,6 +8,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from recommendations.models import UserActivityLog
+from skills.access import visible_skills
 from skills.models import Skill
 
 from .discord_runtime import bot_manager
@@ -79,11 +80,7 @@ def my_bot_skills(request):
 
     serializer = BotSkillInstallSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    skill = get_object_or_404(
-        Skill,
-        pk=serializer.validated_data['skill_id'],
-        status=Skill.STATUS_ACTIVE,
-    )
+    skill = get_object_or_404(visible_skills(request.user), pk=serializer.validated_data['skill_id'])
 
     if BotInstalledSkill.objects.filter(bot=bot, skill=skill).exists():
         return Response(
