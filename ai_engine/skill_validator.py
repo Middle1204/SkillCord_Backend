@@ -66,19 +66,36 @@ _MENTION_KIND = {'#': 'channel', '@&': 'role', '@': 'member', '@!': 'member'}
 _ARG_KIND = {'channel_id': 'channel', 'role_id': 'role', 'user_id': 'member'}
 
 
+def _has_order(step) -> bool:
+    order = step.get('order') if isinstance(step, dict) else None
+    return isinstance(order, int) and not isinstance(order, bool)
+
+
+def in_run_order(steps: list) -> list[tuple[int, dict]]:
+    """실행할 순서대로 (원래 위치, 단계) 목록을 돌려준다. order가 없는 단계는 맨 뒤에 원래 순서로 둔다."""
+    return sorted(
+        enumerate(steps, start=1),
+        key=lambda pair: (0, pair[1]['order']) if _has_order(pair[1]) else (1, pair[0]),
+    )
+
+
+def _targets_previous_members(args: dict) -> bool:
+    """user_id가 비었거나 자리표시 글이면 실행기는 앞 단계의 멤버 목록 전체를 대상으로 삼는다."""
+    user_id = args.get('user_id')
+    if isinstance(user_id, str):
+        user_id = user_id.strip()
+    return user_id in ('', None) or user_id in PLACEHOLDER_VALUES
+
+
 def insert_approval_steps(steps: list[dict]) -> list[dict]:
     """high 위험 Tool 바로 앞에 승인 단계를 넣은 새 steps를 돌려준다.
 
     - 바로 앞 단계가 이미 같은 Tool에 대한 승인 단계면 다시 넣지 않는다.
-    - order 순으로 정렬한 뒤 1부터 다시 번호를 매긴다.
+    - 실행할 순서(in_run_order)로 정렬한 뒤 1부터 다시 번호를 매긴다.
     - 입력 리스트는 바꾸지 않는다.
     """
-    ordered = sorted(
-        steps,
-        key=lambda s: s.get('order', 0) if isinstance(s.get('order'), int) else 0,
-    )
     result: list[dict] = []
-    for step in ordered:
+    for _, step in in_run_order(steps):
         tool_name = step.get('tool')
         if tool_name in HIGH_RISK_TOOLS:
             prev = result[-1] if result else None
@@ -175,14 +192,7 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
     used_since_source = False  # 마지막으로 고른 멤버 목록을 대상 Tool이나 요약 메시지가 이미 썼는지
     acted_since_source = False  # 마지막으로 고른 멤버 목록에 대상 Tool을 실행했는지 (요약 메시지는 제외)
     lost_condition = False  # 좁힌 목록을 요약만 하고 새 목록으로 바꿨는지 (한 번 사라지면 끝까지 유지)
-    # 실행기는 order 순으로 실행하므로 같은 순서로 본다 (order가 없으면 원래 위치 순서)
-    ordered = sorted(
-        enumerate(steps, start=1),
-        key=lambda pair: pair[1]['order']
-        if isinstance(pair[1], dict) and isinstance(pair[1].get('order'), int) and not isinstance(pair[1].get('order'), bool)
-        else 10**6 + pair[0],
-    )
-    for idx, step in ordered:
+    for idx, step in in_run_order(steps):
         if not isinstance(step, dict):
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step은 객체(dict)여야 합니다.'))
             continue
@@ -199,7 +209,7 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
         for problem in check_args(tool_name, args, has_previous_step=member_source is not None):
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step: {problem}'))
 
-        if tool_name in MEMBER_TARGET_TOOLS and args.get('user_id') in ('', None):
+        if tool_name in MEMBER_TARGET_TOOLS and _targets_previous_members(args):
             if member_source == 'all' and tool_name in HIGH_RISK_TOOLS:
                 errors.append((
                     ERROR_INVALID_ARGS,
@@ -252,6 +262,7 @@ def validate_skill(skill_payload: dict) -> ValidationResult:
     """Skill steps가 허용된 Tool 화이트리스트와 인자 스키마를 지키는지 검증합니다.
 
     검증을 통과하면 skill_payload['steps']를 승인 단계가 들어간 steps로 바꿔 둔다.
+    order가 빠진 단계가 있으면 승인이 필요 없어도 번호를 다시 매긴다. 실행기는 order가 없으면 맨 앞에서 실행하기 때문이다.
     (호출하는 쪽이 draft['steps']를 그대로 저장해도 승인 단계가 빠지지 않게 하려는 것)
     """
     steps = skill_payload.get('steps')
@@ -260,7 +271,7 @@ def validate_skill(skill_payload: dict) -> ValidationResult:
         return ValidationResult(is_valid=False, errors=[message for _, message in errors])
 
     required_tools, risk_level, requires_approval = _summarize(steps)
-    if requires_approval:
+    if requires_approval or not all(_has_order(step) for step in steps):
         skill_payload['steps'] = insert_approval_steps(steps)
 
     return ValidationResult(
