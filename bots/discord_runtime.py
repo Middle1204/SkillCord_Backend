@@ -22,10 +22,11 @@ from django.db.models import F
 from django.utils import timezone
 
 from agents.models import AgentGenerationLog
-from agents.views import _find_similar_skills
+from agents.views import _find_similar_skills, select_approved_tools
 from ai_engine.contracts import ALLOWED_TOOLS
 from ai_engine.skill_generator import SkillGenerationError, generate_skill
 from ai_engine.skill_validator import check_skill_for_publish, validate_skill
+from ai_engine.tool_planner import plan_tools_for_request
 from skills.models import Category, Skill
 
 from .crypto import decrypt_bot_token
@@ -179,17 +180,33 @@ def _db_record_execution_log(
     return log.id
 
 
-def _db_generate_skill_draft(bot_id: int, prompt: str) -> dict[str, Any]:
+def _db_plan_skill_tools(prompt: str) -> dict[str, Any]:
+    """LLM 호출 전에 요청에 맞는 Tool 탐색과 역할 요약을 계산한다."""
+    close_old_connections()
+    plan = plan_tools_for_request(prompt, ALLOWED_TOOLS)
+    similar_skills = _find_similar_skills(prompt)
+    return {
+        **plan,
+        'similar_skills': similar_skills[:3],
+    }
+
+
+def _db_generate_skill_draft(
+    bot_id: int,
+    prompt: str,
+    approved_tools: Optional[list[str]] = None,
+) -> dict[str, Any]:
     """Discord 명령에서 ai_engine으로 Skill 초안 생성 + 로그 저장."""
     from django.conf import settings
 
     close_old_connections()
     bot = Bot.objects.select_related('owner').get(pk=bot_id)
     similar_skills = _find_similar_skills(prompt)
+    selected_tools = select_approved_tools(approved_tools)
     try:
         draft = generate_skill(
             user_prompt=prompt,
-            allowed_tools=ALLOWED_TOOLS,
+            allowed_tools=selected_tools,
             api_key=settings.OPENAI_API_KEY or settings.GMS_KEY,
             base_url=settings.OPENAI_BASE_URL or None,
             similar_skills=similar_skills,
@@ -352,6 +369,63 @@ class ApprovalView(discord.ui.View):
             self.decision.set_result(False)
 
 
+class SkillPlanApprovalView(discord.ui.View):
+    """요청에 맞는 Tool과 수행 역할을 먼저 보여주고, 승인 후 Skill 생성을 진행하는 뷰."""
+
+    def __init__(
+        self,
+        client: 'SkillCordBot',
+        prompt: str,
+        plan: dict[str, Any],
+        owner_discord_id: str,
+    ):
+        super().__init__(timeout=180)
+        self.client = client
+        self.prompt = prompt
+        self.plan = plan
+        self.owner_discord_id = owner_discord_id
+        self.approved_tools = [t['name'] for t in plan.get('matched_tools', [])]
+        if not plan.get('can_build', False):
+            self.approve_btn.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if _is_authorized_actor(self.owner_discord_id, interaction.user, interaction.guild):
+            return True
+        await interaction.response.send_message(
+            '서버 관리자 또는 봇 등록 소유자만 Skill 생성을 승인할 수 있습니다.',
+            ephemeral=True,
+        )
+        return False
+
+    @discord.ui.button(label='승인하고 명령어 생성', style=discord.ButtonStyle.primary)
+    async def approve_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.edit_message(
+            content=f'⏳ `{interaction.user.display_name}`님이 역할을 승인했습니다. 명령어를 구현하는 중입니다...',
+            view=self,
+        )
+        embed, view, err = await self.client._build_ai_generation_response(
+            self.prompt,
+            approved_tools=self.approved_tools,
+        )
+        if err:
+            await interaction.followup.send(f'❌ Skill 생성 실패: {err}')
+            return
+        await interaction.followup.send(embed=embed, view=view)
+        self.stop()
+
+    @discord.ui.button(label='취소', style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.edit_message(
+            content=f'🛑 `{interaction.user.display_name}`님이 Skill 생성을 취소했습니다.',
+            view=self,
+        )
+        self.stop()
+
+
 class GeneratedSkillActionView(discord.ui.View):
     """Discord에서 생성된 AI Skill 초안에 대한 [장착 / 공개 저장 / 바로 실행] 버튼."""
 
@@ -507,7 +581,7 @@ class SkillCordBot(discord.Client):
             prefix = '✅' if result.status == 'success' else ('🛑' if result.status == 'cancelled' else '❌')
             await interaction.followup.send(f'{prefix} **{matched["skill_name"]}** 결과: {result.summary}')
 
-        @self.tree.command(name='create_skill', description='자연어 요청으로 AI Skill을 생성해 장착/실행합니다.')
+        @self.tree.command(name='create_skill', description='요청에 맞는 Tool과 역할을 미리 확인하고 승인 후 AI Skill을 만듭니다.')
         @app_commands.describe(prompt='만들고 싶은 자동화 기능을 자연어로 입력하세요')
         async def create_skill_cmd(interaction: discord.Interaction, prompt: str) -> None:
             if not _is_authorized_actor(bot_ref.owner_discord_id, interaction.user, interaction.guild):
@@ -517,17 +591,59 @@ class SkillCordBot(discord.Client):
                 )
                 return
             await interaction.response.defer(ephemeral=False)
-            embed, view, err = await bot_ref._build_ai_generation_response(prompt)
-            if err:
-                await interaction.followup.send(f'❌ Skill 생성 실패: {err}')
-                return
+            embed, view = await bot_ref._build_ai_plan_response(prompt)
             await interaction.followup.send(embed=embed, view=view)
+
+    async def _build_ai_plan_response(
+        self,
+        prompt: str,
+    ) -> tuple[discord.Embed, SkillPlanApprovalView]:
+        plan = await sync_to_async(_db_plan_skill_tools)(prompt)
+        can_build = bool(plan.get('can_build'))
+        color = (
+            discord.Color.red()
+            if not can_build
+            else (discord.Color.orange() if plan.get('requires_approval') else discord.Color.blue())
+        )
+        embed = discord.Embed(
+            title='Skill 생성 계획 미리보기' if can_build else '지원 범위 확인 필요',
+            description=plan.get('role_summary', ''),
+            color=color,
+        )
+        embed.add_field(name='요청 내용', value=prompt[:1024], inline=False)
+
+        matched = plan.get('matched_tools') or []
+        if matched:
+            lines = [
+                f'• `{t["name"]}` ({t["risk_label"]}) — {t["description"]}'
+                for t in matched
+            ]
+            embed.add_field(name='탐색된 관련 Tools', value='\n'.join(lines)[:1024], inline=False)
+        else:
+            embed.add_field(name='탐색된 관련 Tools', value='일치하는 허용 Tool이 없습니다.', inline=False)
+
+        missing = plan.get('missing_capabilities') or []
+        if missing:
+            embed.add_field(
+                name='현재 지원하지 않는 기능',
+                value='\n'.join(f'• {m}' for m in missing)[:1024],
+                inline=False,
+            )
+
+        similar = plan.get('similar_skills') or []
+        if similar:
+            sim_text = '\n'.join(f'• **{s["name"]}** ({s["reason"]})' for s in similar)
+            embed.add_field(name='기존 유사 Skill 참고', value=sim_text[:1024], inline=False)
+
+        view = SkillPlanApprovalView(self, prompt, plan, self.owner_discord_id)
+        return embed, view
 
     async def _build_ai_generation_response(
         self,
         prompt: str,
+        approved_tools: Optional[list[str]] = None,
     ) -> tuple[Optional[discord.Embed], Optional[GeneratedSkillActionView], str]:
-        gen = await sync_to_async(_db_generate_skill_draft)(self.bot_id, prompt)
+        gen = await sync_to_async(_db_generate_skill_draft)(self.bot_id, prompt, approved_tools)
         if not gen.get('ok'):
             return None, None, gen.get('error', '알 수 없는 오류')
 
@@ -776,10 +892,7 @@ class SkillCordBot(discord.Client):
                 await message.reply('자연어 AI Skill 생성은 서버 관리자 또는 봇 등록 소유자만 요청할 수 있습니다.')
                 return
 
-            embed, view, err = await self._build_ai_generation_response(prompt)
-            if err:
-                await message.reply(f'❌ Skill 생성 실패: {err}')
-                return
+            embed, view = await self._build_ai_plan_response(prompt)
             await message.reply(embed=embed, view=view)
 
 
