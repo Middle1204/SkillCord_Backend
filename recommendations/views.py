@@ -12,6 +12,7 @@ from ai_engine.recommender import (
     search_hub,
 )
 from bots.models import BotExecutionLog, BotInstalledSkill
+from skills.access import visible_skills
 from skills.models import Skill
 from skills.serializers import SkillListSerializer
 
@@ -115,7 +116,7 @@ def survey_recommendations(request):
 @permission_classes([AllowAny])
 def similar_skills(request, pk: int):
     """특정 Skill과 콘텐츠 유사도가 높은 Skill 추천."""
-    target = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
+    target = get_object_or_404(visible_skills(request.user), pk=pk)
     installed_ids: list[int] = []
     if request.user.is_authenticated:
         installed_ids = list(

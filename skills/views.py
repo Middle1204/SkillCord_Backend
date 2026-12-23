@@ -9,6 +9,7 @@ from rest_framework.response import Response
 
 from recommendations.models import UserActivityLog
 
+from .access import visible_skills
 from .models import Category, Skill, SkillBookmark, SkillLike
 from .permissions import IsAuthorOrAdminOrReadOnly
 from .serializers import (
@@ -117,7 +118,7 @@ class SkillDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 
 def _toggle_skill_relation(request, pk: int, model, action_type: str, flag_name: str):
-    skill = get_object_or_404(Skill, pk=pk, status=Skill.STATUS_ACTIVE)
+    skill = get_object_or_404(visible_skills(request.user), pk=pk)
     obj, created = model.objects.get_or_create(user=request.user, skill=skill)
     if not created:
         obj.delete()
