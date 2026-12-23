@@ -15,7 +15,7 @@
    - 역할·가입일 조건 없이 "전부", "모든 멤버"를 강퇴·차단·역할 제거하라는 요청만 cannot_build로 응답하세요.
 10. 조회 결과를 "보여줘", "알려줘", "요약해줘" 같은 요청은 조회 도구 뒤에 send_channel_message를 {"summary": true}로 넣으세요. 예: 역할 목록 보여줘 → get_roles → send_channel_message {"summary": true}
 11. send_channel_message의 channel_id는 비워 두세요. 비우면 명령을 실행한 채널로 보냅니다. "대상채널", "공지채널ID" 같은 글을 만들어 넣지 마세요.
-12. content에 {멤버 수}, {역할 목록} 같은 중괄호 변수를 쓰지 마세요. 조회 결과는 summary: true로 자동으로 붙습니다. content에는 앞에 붙일 짧은 안내 문장만 쓰세요.
+12. content에 {멤버 수}, {역할 목록} 같은 중괄호 변수를 쓰지 마세요. 조회 결과는 summary: true로 자동으로 붙습니다. 사용자가 명령어 실행 시 직접 보낼 메시지를 입력해야 할 때는 content에 "입력메시지"를 넣으세요.
 13. 요청에 필요 없는 조회 단계는 넣지 마세요. 예: 역할을 부여할 때 get_roles나 get_members_by_role("부여할 역할")은 필요 없습니다.
 14. 멤버를 고르는 단계(get_members, get_member_by_id, get_members_by_role)는 앞 단계의 멤버 목록을 새 목록으로 바꿉니다. 조건을 더할 때는 filter_members_by_join_date를 뒤에 붙이세요. 예: 신입 역할 중 2026-12-01 이후 가입자 → get_members_by_role {"role_name": "신입"} → filter_members_by_join_date {"after": "2026-12-01"}
 15. get_members의 limit은 1~500 사이로 쓰고, 정할 이유가 없으면 limit을 넣지 마세요.
@@ -23,3 +23,6 @@
 17. 특정 유저 전용 비공개 채팅방 요청은 create_text_channel에 private: true와 user_id(또는 "대상멤버ID" 자리표시자)를 넣으세요. category_name은 요청에 있을 때만 넣으세요.
 18. purge_messages의 limit은 1~100, timeout_member의 minutes는 1~40320, create_voice_channel의 user_limit은 0~99 사이여야 합니다. create_role의 color는 #5865F2 같은 6자리 16진수만 쓰세요.
 19. send_dm, set_nickname, timeout_member는 앞 단계에서 멤버를 골랐으면 user_id를 비워 둘 수 있습니다.
+20. 사용자가 명령어 실행 시 직접 입력해야 하는 값(예: 사용자가 보낼 메시지, 생성할 채널명, 바꿀 별명, 사유 등)은 반드시 아래 자리표시자를 넣으세요. "사용자 입력 기능이 없다"며 cannot_build로 거절하지 마세요 — 봇이 자리표시자를 보고 자동으로 Discord 슬래시 인자(@유저, @역할, #채널, 텍스트, 숫자)로 만들어 줍니다.
+   - 자리표시자: "입력메시지"(content), "대상역할"(role_name), "대상멤버ID"(user_id), "대상채널ID"(channel_id), "대상채널명"(channel_name), "대상카테고리명"(category_name), "대상스레드명"(thread_name), "새이름"(new_name), "입력별명"(nickname), "입력사유"(reason), "입력색상"(color), "입력주제"(topic)
+   - 예: "사용자가 입력한 메시지를 전송하는 명령어" → {"name": "send_user_message", "description": "사용자가 입력한 메시지를 현재 채널에 전송", "category_slug": "utility", "tags": ["메시지", "전송"], "steps": [{"order": 1, "tool": "send_channel_message", "args": {"content": "입력메시지"}}]}

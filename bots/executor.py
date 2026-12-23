@@ -13,15 +13,40 @@ from typing import Any, Awaitable, Callable, Optional
 import discord
 
 KST = timezone(timedelta(hours=9))
-PLACEHOLDER_VALUES = {'', '대상역할', '대상멤버ID', '대상채널ID'}
+PLACEHOLDER_VALUES = {
+    '',
+    '대상역할',
+    '대상멤버ID',
+    '대상채널ID',
+    '입력메시지',
+    '대상채널명',
+    '대상카테고리명',
+    '대상스레드명',
+    '새이름',
+    '입력별명',
+    '입력사유',
+    '입력색상',
+    '입력주제',
+}
 MAX_DESTRUCTIVE_TARGETS = 25
 MAX_DM_TARGETS = 10
 MAX_PURGE_LIMIT = 100
 MAX_TIMEOUT_MINUTES = 40320
+MAX_SLASH_PARAMS = 10
 # 멤버를 대상으로 하는 위험 Tool. 대상이 0명이면 승인을 요청하지 않는다
 DESTRUCTIVE_TOOLS = {'kick_member', 'ban_member', 'remove_role', 'timeout_member'}
 
 ApprovalCallback = Callable[[str, dict[str, Any]], Awaitable[bool]]
+
+
+@dataclass(frozen=True)
+class SlashParamSpec:
+    """Skill steps에서 추론된 Discord 슬래시 명령어 인자 규격."""
+
+    name: str
+    config_key: str
+    kind: str  # 'member' | 'role' | 'channel' | 'str' | 'int'
+    description: str
 
 
 @dataclass
@@ -46,21 +71,42 @@ MEMBER_SOURCE_TOOLS_FOR_ARGS = {
     'get_members_by_role',
     'filter_members_by_join_date',
 }
+DATA_SOURCE_TOOLS_FOR_ARGS = MEMBER_SOURCE_TOOLS_FOR_ARGS | {'get_roles', 'get_channels', 'get_server_info'}
+
+_PARAM_CATALOG: dict[str, SlashParamSpec] = {
+    'member': SlashParamSpec('member', 'user_id', 'member', '대상 멤버 (@유저)'),
+    'role': SlashParamSpec('role', 'role_name', 'role', '대상 역할 (@역할)'),
+    'channel': SlashParamSpec('channel', 'channel_id', 'channel', '대상 채널 (#채널)'),
+    'message': SlashParamSpec('message', 'content', 'str', '전송할 메시지 내용'),
+    'channel_name': SlashParamSpec('channel_name', 'channel_name', 'str', '생성할 채널 이름'),
+    'category_name': SlashParamSpec('category_name', 'category_name', 'str', '카테고리 이름'),
+    'thread_name': SlashParamSpec('thread_name', 'thread_name', 'str', '생성할 스레드 이름'),
+    'new_name': SlashParamSpec('new_name', 'new_name', 'str', '변경할 새 이름'),
+    'nickname': SlashParamSpec('nickname', 'nickname', 'str', '변경할 별명'),
+    'reason': SlashParamSpec('reason', 'reason', 'str', '실행 사유'),
+    'color': SlashParamSpec('color', 'color', 'str', '색상 HEX 코드 (예: #5865F2)'),
+    'topic': SlashParamSpec('topic', 'topic', 'str', '채널 주제'),
+    'limit': SlashParamSpec('limit', 'limit', 'int', '삭제할 메시지 개수 (1~100)'),
+    'minutes': SlashParamSpec('minutes', 'minutes', 'int', '타임아웃 시간(분)'),
+}
+
+_PARAM_ORDER = list(_PARAM_CATALOG.keys())
 
 
-def infer_slash_params(
+def infer_slash_param_specs(
     steps: list[dict[str, Any]],
     custom_config: Optional[dict[str, Any]] = None,
-) -> list[str]:
-    """Skill steps의 자리표시/미지정 인자를 분석해 Discord 슬래시 인자(['member', 'role', 'channel'])를 추론한다."""
+) -> list[SlashParamSpec]:
+    """Skill steps의 자리표시/미지정 인자를 분석해 Discord 슬래시 인자 스펙 목록을 추론한다."""
     config = custom_config or {}
     sorted_steps = sorted(steps or [], key=lambda s: s.get('order', 0))
     has_member_source = False
-    params: list[str] = []
+    has_data_source = False
+    selected: list[str] = []
 
-    def _add(param: str) -> None:
-        if param not in params:
-            params.append(param)
+    def _add(param_name: str) -> None:
+        if param_name in _PARAM_CATALOG and param_name not in selected:
+            selected.append(param_name)
 
     for step in sorted_steps:
         tool_name = str(step.get('tool') or '')
@@ -94,12 +140,62 @@ def infer_slash_params(
             if raw_cid == '대상채널ID':
                 _add('channel')
 
+        # 자유 텍스트 / 이름 / 사유 / 색상 / 주제 인자 자동 추론
+        if tool_name in ('send_channel_message', 'send_dm'):
+            raw_content = str(merged.get('content') or '').strip()
+            wants_summary = bool(merged.get('summary'))
+            if raw_content == '입력메시지' or (not wants_summary and not raw_content and not has_data_source):
+                _add('message')
+
+        if tool_name in ('create_text_channel', 'create_voice_channel'):
+            if _is_placeholder(merged.get('channel_name')):
+                _add('channel_name')
+            if str(merged.get('category_name') or '').strip() == '대상카테고리명':
+                _add('category_name')
+            if str(merged.get('topic') or '').strip() == '입력주제':
+                _add('topic')
+
+        if tool_name == 'create_category' and _is_placeholder(merged.get('category_name')):
+            _add('category_name')
+
+        if tool_name == 'create_thread' and _is_placeholder(merged.get('thread_name')):
+            _add('thread_name')
+
+        if tool_name == 'rename_channel' and _is_placeholder(merged.get('new_name')):
+            _add('new_name')
+
+        if tool_name == 'set_nickname' and _is_placeholder(merged.get('nickname')):
+            _add('nickname')
+
+        if tool_name == 'create_role' and str(merged.get('color') or '').strip() == '입력색상':
+            _add('color')
+
+        if tool_name in ('kick_member', 'ban_member', 'timeout_member', 'unban_member', 'delete_channel', 'delete_role'):
+            if str(merged.get('reason') or '').strip() == '입력사유':
+                _add('reason')
+
+        if tool_name == 'purge_messages' and not merged.get('limit'):
+            _add('limit')
+
+        if tool_name == 'timeout_member' and not merged.get('minutes'):
+            _add('minutes')
+
         if tool_name in MEMBER_SOURCE_TOOLS_FOR_ARGS:
             has_member_source = True
+        if tool_name in DATA_SOURCE_TOOLS_FOR_ARGS:
+            has_data_source = True
 
-    order_map = {'member': 0, 'role': 1, 'channel': 2}
-    params.sort(key=lambda p: order_map.get(p, 9))
-    return params
+    order_map = {name: idx for idx, name in enumerate(_PARAM_ORDER)}
+    selected.sort(key=lambda p: order_map.get(p, 99))
+    return [_PARAM_CATALOG[name] for name in selected[:MAX_SLASH_PARAMS]]
+
+
+def infer_slash_params(
+    steps: list[dict[str, Any]],
+    custom_config: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    """Skill steps의 자리표시/미지정 인자를 분석해 Discord 슬래시 인자 이름 목록을 추론한다."""
+    return [spec.name for spec in infer_slash_param_specs(steps, custom_config)]
 
 
 def _is_placeholder(value: Any) -> bool:
@@ -123,7 +219,7 @@ def _merge_custom_config(
         if _is_placeholder(merged.get('channel_id')) and custom_config.get('channel_id'):
             merged['channel_id'] = str(custom_config['channel_id']).strip()
     if tool_name in ('send_channel_message', 'send_dm'):
-        if not merged.get('content') and custom_config.get('content'):
+        if _is_placeholder(merged.get('content')) and custom_config.get('content'):
             merged['content'] = str(custom_config['content'])
     if tool_name in ('get_members_by_role', 'assign_role', 'remove_role', 'create_role', 'delete_role'):
         if _is_placeholder(merged.get('role_name')) and custom_config.get('role_name'):
@@ -142,9 +238,35 @@ def _merge_custom_config(
     ):
         if _is_placeholder(merged.get('user_id')) and custom_config.get('user_id'):
             merged['user_id'] = str(custom_config['user_id']).strip()
+    if tool_name in ('create_text_channel', 'create_voice_channel'):
+        if _is_placeholder(merged.get('channel_name')) and custom_config.get('channel_name'):
+            merged['channel_name'] = str(custom_config['channel_name']).strip()
+        if _is_placeholder(merged.get('category_name')) and custom_config.get('category_name'):
+            merged['category_name'] = str(custom_config['category_name']).strip()
+        if _is_placeholder(merged.get('topic')) and custom_config.get('topic'):
+            merged['topic'] = str(custom_config['topic']).strip()
+    if tool_name == 'create_category':
+        if _is_placeholder(merged.get('category_name')) and custom_config.get('category_name'):
+            merged['category_name'] = str(custom_config['category_name']).strip()
+    if tool_name == 'create_thread':
+        if _is_placeholder(merged.get('thread_name')) and custom_config.get('thread_name'):
+            merged['thread_name'] = str(custom_config['thread_name']).strip()
+    if tool_name == 'rename_channel':
+        if _is_placeholder(merged.get('new_name')) and custom_config.get('new_name'):
+            merged['new_name'] = str(custom_config['new_name']).strip()
+    if tool_name == 'set_nickname':
+        if _is_placeholder(merged.get('nickname')) and custom_config.get('nickname'):
+            merged['nickname'] = str(custom_config['nickname']).strip()
+    if tool_name == 'create_role':
+        if _is_placeholder(merged.get('color')) and custom_config.get('color'):
+            merged['color'] = str(custom_config['color']).strip()
     if tool_name in ('kick_member', 'ban_member', 'timeout_member', 'unban_member', 'delete_channel', 'delete_role'):
-        if not merged.get('reason') and custom_config.get('reason'):
+        if _is_placeholder(merged.get('reason')) and custom_config.get('reason'):
             merged['reason'] = str(custom_config['reason']).strip()
+    if tool_name == 'purge_messages' and not merged.get('limit') and custom_config.get('limit') is not None:
+        merged['limit'] = custom_config['limit']
+    if tool_name == 'timeout_member' and not merged.get('minutes') and custom_config.get('minutes') is not None:
+        merged['minutes'] = custom_config['minutes']
     return merged
 
 
@@ -370,6 +492,8 @@ async def execute_skill_steps(
             elif tool_name == 'send_channel_message':
                 target_ch = await _resolve_text_channel(guild, channel, args)
                 content = str(args.get('content') or '').strip()
+                if content == '입력메시지':
+                    content = ''
                 if args.get('summary') or not content:
                     summary_body = _build_ctx_summary(ctx)
                     content = f'{content}\n{summary_body}'.strip() if content else summary_body
@@ -606,6 +730,8 @@ async def execute_skill_steps(
                 if len(targets) > MAX_DM_TARGETS:
                     raise ValueError(f'안전 제한 초과: 한 번에 최대 {MAX_DM_TARGETS}명까지만 DM을 보낼 수 있습니다.')
                 content = str(args.get('content') or '').strip()
+                if content == '입력메시지':
+                    content = ''
                 if args.get('summary') or not content:
                     summary_body = _build_ctx_summary(ctx)
                     content = f'{content}\n{summary_body}'.strip() if content else summary_body
