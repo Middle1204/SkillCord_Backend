@@ -15,8 +15,11 @@ import discord
 KST = timezone(timedelta(hours=9))
 PLACEHOLDER_VALUES = {'', '대상역할', '대상멤버ID', '대상채널ID'}
 MAX_DESTRUCTIVE_TARGETS = 25
+MAX_DM_TARGETS = 10
+MAX_PURGE_LIMIT = 100
+MAX_TIMEOUT_MINUTES = 40320
 # 멤버를 대상으로 하는 위험 Tool. 대상이 0명이면 승인을 요청하지 않는다
-DESTRUCTIVE_TOOLS = {'kick_member', 'ban_member', 'remove_role'}
+DESTRUCTIVE_TOOLS = {'kick_member', 'ban_member', 'remove_role', 'timeout_member'}
 
 ApprovalCallback = Callable[[str, dict[str, Any]], Awaitable[bool]]
 
@@ -30,11 +33,73 @@ class SkillExecutionResult:
 
 
 def sanitize_command_name(raw_name: str, fallback_id: Optional[int] = None) -> str:
-    """Discord 슬래시/접두어 명령 이름 규칙([a-z0-9_-]{1,32})에 맞게 정규화한다."""
-    cleaned = re.sub(r'[^a-z0-9_-]+', '_', (raw_name or '').strip().lower()).strip('_-')
+    """Discord 슬래시 명령 이름 규칙(영문 소문자·한글·숫자·_- 1~32자)에 맞게 정규화한다."""
+    cleaned = re.sub(r'[^a-z0-9가-힣_-]+', '_', (raw_name or '').strip().lower()).strip('_-')
     if not cleaned:
         return f'skill_{fallback_id}' if fallback_id else 'skill'
     return cleaned[:32]
+
+
+MEMBER_SOURCE_TOOLS_FOR_ARGS = {
+    'get_members',
+    'get_member_by_id',
+    'get_members_by_role',
+    'filter_members_by_join_date',
+}
+
+
+def infer_slash_params(
+    steps: list[dict[str, Any]],
+    custom_config: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    """Skill steps의 자리표시/미지정 인자를 분석해 Discord 슬래시 인자(['member', 'role', 'channel'])를 추론한다."""
+    config = custom_config or {}
+    sorted_steps = sorted(steps or [], key=lambda s: s.get('order', 0))
+    has_member_source = False
+    params: list[str] = []
+
+    def _add(param: str) -> None:
+        if param not in params:
+            params.append(param)
+
+    for step in sorted_steps:
+        tool_name = str(step.get('tool') or '')
+        merged = _merge_custom_config(tool_name, step.get('args') or {}, config)
+        raw_uid = str(merged.get('user_id') or '').strip()
+        raw_cid = str(merged.get('channel_id') or '').strip()
+
+        if tool_name in ('get_members_by_role', 'assign_role', 'remove_role', 'create_role', 'delete_role'):
+            if _is_placeholder(merged.get('role_name')):
+                _add('role')
+
+        if tool_name in (
+            'get_member_by_id',
+            'assign_role',
+            'remove_role',
+            'kick_member',
+            'ban_member',
+            'timeout_member',
+            'unban_member',
+            'set_nickname',
+            'send_dm',
+        ):
+            if raw_uid == '대상멤버ID' or (not has_member_source and _is_placeholder(raw_uid)):
+                _add('member')
+
+        if tool_name == 'create_text_channel' and bool(merged.get('private')):
+            if raw_uid == '대상멤버ID' or (not has_member_source and _is_placeholder(raw_uid)):
+                _add('member')
+
+        if tool_name in ('send_channel_message', 'rename_channel', 'delete_channel', 'create_thread', 'pin_message', 'purge_messages'):
+            if raw_cid == '대상채널ID':
+                _add('channel')
+
+        if tool_name in MEMBER_SOURCE_TOOLS_FOR_ARGS:
+            has_member_source = True
+
+    order_map = {'member': 0, 'role': 1, 'channel': 2}
+    params.sort(key=lambda p: order_map.get(p, 9))
+    return params
 
 
 def _is_placeholder(value: Any) -> bool:
@@ -54,18 +119,30 @@ def _merge_custom_config(
     if not custom_config:
         return merged
 
-    if tool_name == 'send_channel_message':
+    if tool_name in ('send_channel_message', 'rename_channel', 'delete_channel', 'create_thread', 'pin_message', 'purge_messages'):
         if _is_placeholder(merged.get('channel_id')) and custom_config.get('channel_id'):
             merged['channel_id'] = str(custom_config['channel_id']).strip()
+    if tool_name in ('send_channel_message', 'send_dm'):
         if not merged.get('content') and custom_config.get('content'):
             merged['content'] = str(custom_config['content'])
-    if tool_name in ('get_members_by_role', 'assign_role', 'remove_role'):
+    if tool_name in ('get_members_by_role', 'assign_role', 'remove_role', 'create_role', 'delete_role'):
         if _is_placeholder(merged.get('role_name')) and custom_config.get('role_name'):
             merged['role_name'] = str(custom_config['role_name']).strip()
-    if tool_name in ('get_member_by_id', 'assign_role', 'remove_role', 'kick_member', 'ban_member'):
+    if tool_name in (
+        'get_member_by_id',
+        'assign_role',
+        'remove_role',
+        'kick_member',
+        'ban_member',
+        'timeout_member',
+        'unban_member',
+        'set_nickname',
+        'send_dm',
+        'create_text_channel',
+    ):
         if _is_placeholder(merged.get('user_id')) and custom_config.get('user_id'):
             merged['user_id'] = str(custom_config['user_id']).strip()
-    if tool_name in ('kick_member', 'ban_member'):
+    if tool_name in ('kick_member', 'ban_member', 'timeout_member', 'unban_member', 'delete_channel', 'delete_role'):
         if not merged.get('reason') and custom_config.get('reason'):
             merged['reason'] = str(custom_config['reason']).strip()
     return merged
@@ -151,10 +228,45 @@ def _find_role(guild: Any, role_name: str) -> Any:
     return None
 
 
+def _find_category(guild: Any, category_name: str) -> Any:
+    target = (category_name or '').strip().lower()
+    if not target:
+        return None
+    for cat in getattr(guild, 'categories', []) or []:
+        if cat.name.lower() == target:
+            return cat
+    return None
+
+
+def _parse_hex_color(raw: Any) -> Optional[discord.Color]:
+    text = str(raw or '').strip().lstrip('#')
+    if not re.match(r'^[0-9a-fA-F]{6}$', text):
+        return None
+    return discord.Color(int(text, 16))
+
+
+async def _resolve_any_channel(guild: Any, current_channel: Any, args: dict[str, Any]) -> Any:
+    raw_cid = str(args.get('channel_id') or '').strip()
+    if raw_cid and raw_cid.isdigit():
+        cid = int(raw_cid)
+        ch = guild.get_channel(cid) if hasattr(guild, 'get_channel') else None
+        if ch is None and hasattr(guild, 'fetch_channel'):
+            ch = await guild.fetch_channel(cid)
+        if ch is not None:
+            return ch
+    if current_channel is not None:
+        return current_channel
+    raise ValueError('대상 채널을 찾을 수 없습니다.')
+
+
 def _build_ctx_summary(ctx: dict[str, Any]) -> str:
     parts: list[str] = []
     members = ctx.get('members') or []
     roles = ctx.get('roles') or []
+    channels = ctx.get('channels') or []
+    server_info = ctx.get('server_info') or ''
+    if server_info:
+        parts.append(server_info)
     if members:
         names = ', '.join(getattr(m, 'display_name', str(m)) for m in members[:15])
         suffix = f' 외 {len(members) - 15}명' if len(members) > 15 else ''
@@ -162,6 +274,10 @@ def _build_ctx_summary(ctx: dict[str, Any]) -> str:
     if roles:
         rnames = ', '.join(getattr(r, 'name', str(r)) for r in roles[:20])
         parts.append(f'역할 {len(roles)}개: {rnames}')
+    if channels:
+        cnames = ', '.join(getattr(c, 'name', str(c)) for c in channels[:20])
+        suffix = f' 외 {len(channels) - 20}개' if len(channels) > 20 else ''
+        parts.append(f'채널 {len(channels)}개: {cnames}{suffix}')
     return '\n'.join(parts) or '실행 결과가 없습니다.'
 
 
@@ -188,7 +304,7 @@ async def execute_skill_steps(
     config = custom_config or {}
     sorted_steps = sorted(steps or [], key=lambda s: s.get('order', 0))
     # members가 None이면 조회 전, []이면 조회했지만 0명 (0명을 서버 전체로 바꾸면 안 된다)
-    ctx: dict[str, Any] = {'members': None, 'roles': []}
+    ctx: dict[str, Any] = {'members': None, 'roles': [], 'channels': [], 'server_info': ''}
     step_results: list[dict[str, Any]] = []
     requires_approval = False
 
@@ -321,6 +437,227 @@ async def execute_skill_steps(
                 for member in targets:
                     await member.ban(reason=reason)
                 detail = f'멤버 {len(targets)}명 차단 완료' if targets else '대상 멤버가 없어 차단하지 않았습니다'
+
+            elif tool_name == 'get_channels':
+                ctype = str(args.get('channel_type') or 'all').strip().lower()
+                if ctype == 'text':
+                    channels = list(getattr(guild, 'text_channels', []) or [])
+                elif ctype == 'voice':
+                    channels = list(getattr(guild, 'voice_channels', []) or [])
+                elif ctype == 'category':
+                    channels = list(getattr(guild, 'categories', []) or [])
+                else:
+                    channels = list(getattr(guild, 'channels', []) or [])
+                ctx['channels'] = channels
+                detail = f'채널 {len(channels)}개 조회 ({ctype})'
+
+            elif tool_name == 'get_server_info':
+                gname = getattr(guild, 'name', '서버')
+                mcount = getattr(guild, 'member_count', None)
+                if mcount is None:
+                    mcount = len(getattr(guild, 'members', []) or [])
+                ccount = len(getattr(guild, 'channels', []) or [])
+                rcount = len([r for r in (getattr(guild, 'roles', []) or []) if r.name != '@everyone'])
+                boost = getattr(guild, 'premium_tier', 0)
+                info = f'서버 "{gname}" · 멤버 {mcount}명 · 채널 {ccount}개 · 역할 {rcount}개 · 부스트 Lv.{boost}'
+                ctx['server_info'] = info
+                detail = info
+
+            elif tool_name == 'create_text_channel':
+                ch_name = str(args.get('channel_name') or '').strip()
+                if not ch_name:
+                    raise ValueError('생성할 channel_name이 비어 있습니다.')
+                category = _find_category(guild, str(args.get('category_name') or ''))
+                topic = str(args.get('topic') or '').strip() or None
+                is_private = bool(args.get('private', False))
+                kwargs: dict[str, Any] = {'name': ch_name[:100]}
+                if category is not None:
+                    kwargs['category'] = category
+                if topic:
+                    kwargs['topic'] = topic[:1024]
+                if is_private:
+                    overwrites: dict[Any, Any] = {
+                        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    }
+                    bot_member = getattr(guild, 'me', None)
+                    if bot_member is not None:
+                        overwrites[bot_member] = discord.PermissionOverwrite(
+                            view_channel=True,
+                            send_messages=True,
+                            read_message_history=True,
+                        )
+                    targets = await _resolve_target_members(guild, args, ctx)
+                    for target_member in targets[:10]:
+                        overwrites[target_member] = discord.PermissionOverwrite(
+                            view_channel=True,
+                            send_messages=True,
+                            read_message_history=True,
+                        )
+                    kwargs['overwrites'] = overwrites
+                created = await guild.create_text_channel(**kwargs)
+                ctx['channels'] = [created]
+                detail = (
+                    f'비공개 텍스트 채널 "#{created.name}" 생성'
+                    if is_private
+                    else f'텍스트 채널 "#{created.name}" 생성'
+                )
+
+            elif tool_name == 'create_voice_channel':
+                ch_name = str(args.get('channel_name') or '').strip()
+                if not ch_name:
+                    raise ValueError('생성할 channel_name이 비어 있습니다.')
+                category = _find_category(guild, str(args.get('category_name') or ''))
+                user_limit = max(0, min(int(args.get('user_limit') or 0), 99))
+                kwargs = {'name': ch_name[:100], 'user_limit': user_limit}
+                if category is not None:
+                    kwargs['category'] = category
+                created = await guild.create_voice_channel(**kwargs)
+                ctx['channels'] = [created]
+                detail = f'음성 채널 "{created.name}" 생성'
+
+            elif tool_name == 'create_category':
+                cat_name = str(args.get('category_name') or '').strip()
+                if not cat_name:
+                    raise ValueError('생성할 category_name이 비어 있습니다.')
+                created = await guild.create_category(name=cat_name[:100])
+                ctx['channels'] = [created]
+                detail = f'카테고리 "{created.name}" 생성'
+
+            elif tool_name == 'rename_channel':
+                new_name = str(args.get('new_name') or '').strip()
+                if not new_name:
+                    raise ValueError('변경할 new_name이 비어 있습니다.')
+                target_ch = await _resolve_any_channel(guild, channel, args)
+                old_name = getattr(target_ch, 'name', str(target_ch))
+                await target_ch.edit(name=new_name[:100], reason='SkillCord 채널 이름 변경')
+                detail = f'채널 이름 변경: "{old_name}" → "{new_name[:100]}"'
+
+            elif tool_name == 'delete_channel':
+                raw_cid = str(args.get('channel_id') or '').strip()
+                if not raw_cid.isdigit():
+                    raise ValueError('삭제할 channel_id는 숫자 ID여야 합니다.')
+                target_ch = guild.get_channel(int(raw_cid)) if hasattr(guild, 'get_channel') else None
+                if target_ch is None and hasattr(guild, 'fetch_channel'):
+                    target_ch = await guild.fetch_channel(int(raw_cid))
+                if target_ch is None:
+                    raise ValueError(f'채널(ID: {raw_cid})을 찾을 수 없습니다.')
+                cname = getattr(target_ch, 'name', raw_cid)
+                reason = str(args.get('reason') or 'SkillCord 채널 삭제').strip()
+                await target_ch.delete(reason=reason)
+                detail = f'채널 "{cname}" 삭제 완료'
+
+            elif tool_name == 'create_thread':
+                thread_name = str(args.get('thread_name') or '').strip()
+                if not thread_name:
+                    raise ValueError('생성할 thread_name이 비어 있습니다.')
+                target_ch = await _resolve_text_channel(guild, channel, args)
+                is_private = bool(args.get('private', False))
+                thread_type = (
+                    discord.ChannelType.private_thread
+                    if is_private
+                    else discord.ChannelType.public_thread
+                )
+                thread = await target_ch.create_thread(
+                    name=thread_name[:100],
+                    type=thread_type,
+                    reason='SkillCord 스레드 생성',
+                )
+                detail = f'스레드 "{thread.name}" 생성'
+
+            elif tool_name == 'create_role':
+                role_name = str(args.get('role_name') or '').strip()
+                if not role_name:
+                    raise ValueError('생성할 role_name이 비어 있습니다.')
+                color = _parse_hex_color(args.get('color'))
+                role_kwargs: dict[str, Any] = {
+                    'name': role_name[:100],
+                    'mentionable': bool(args.get('mentionable', False)),
+                    'hoist': bool(args.get('hoist', False)),
+                    'reason': 'SkillCord 역할 생성',
+                }
+                if color is not None:
+                    role_kwargs['colour'] = color
+                role = await guild.create_role(**role_kwargs)
+                ctx['roles'] = [role]
+                detail = f'역할 "{role.name}" 생성 완료'
+
+            elif tool_name == 'delete_role':
+                role_name = str(args.get('role_name') or '').strip()
+                role = _find_role(guild, role_name)
+                if role is None:
+                    raise ValueError(f'삭제할 "{role_name}" 역할을 찾을 수 없습니다.')
+                reason = str(args.get('reason') or 'SkillCord 역할 삭제').strip()
+                await role.delete(reason=reason)
+                detail = f'역할 "{role.name}" 삭제 완료'
+
+            elif tool_name == 'set_nickname':
+                nickname = str(args.get('nickname') or '').strip()[:32] or None
+                targets = await _resolve_target_members(guild, args, ctx)
+                for member in targets:
+                    await member.edit(nick=nickname, reason='SkillCord 별명 변경')
+                detail = (
+                    f'{len(targets)}명 별명 변경 → "{nickname or "기본값"}"'
+                    if targets
+                    else '대상 멤버가 없어 별명을 변경하지 않았습니다'
+                )
+
+            elif tool_name == 'send_dm':
+                targets = await _resolve_target_members(guild, args, ctx)
+                if len(targets) > MAX_DM_TARGETS:
+                    raise ValueError(f'안전 제한 초과: 한 번에 최대 {MAX_DM_TARGETS}명까지만 DM을 보낼 수 있습니다.')
+                content = str(args.get('content') or '').strip()
+                if args.get('summary') or not content:
+                    summary_body = _build_ctx_summary(ctx)
+                    content = f'{content}\n{summary_body}'.strip() if content else summary_body
+                sent = 0
+                for member in targets:
+                    await member.send(content[:2000])
+                    sent += 1
+                detail = f'{sent}명에게 DM 전송 완료' if sent else '대상 멤버가 없어 DM을 보내지 않았습니다'
+
+            elif tool_name == 'pin_message':
+                target_ch = await _resolve_text_channel(guild, channel, args)
+                raw_mid = str(args.get('message_id') or '').strip()
+                msg = None
+                if raw_mid and raw_mid.isdigit():
+                    msg = await target_ch.fetch_message(int(raw_mid))
+                else:
+                    async for m in target_ch.history(limit=1):
+                        msg = m
+                        break
+                if msg is None:
+                    raise ValueError('고정할 메시지를 찾을 수 없습니다.')
+                await msg.pin(reason='SkillCord 메시지 고정')
+                detail = f'#{getattr(target_ch, "name", target_ch)} 채널 메시지 고정 완료'
+
+            elif tool_name == 'purge_messages':
+                limit = max(1, min(int(args.get('limit') or 1), MAX_PURGE_LIMIT))
+                target_ch = await _resolve_text_channel(guild, channel, args)
+                deleted = await target_ch.purge(limit=limit)
+                detail = f'#{getattr(target_ch, "name", target_ch)} 채널 메시지 {len(deleted)}개 삭제 완료'
+
+            elif tool_name == 'timeout_member':
+                minutes = max(1, min(int(args.get('minutes') or 1), MAX_TIMEOUT_MINUTES))
+                reason = str(args.get('reason') or 'SkillCord 타임아웃').strip()
+                targets = await _resolve_target_members(guild, args, ctx)
+                if len(targets) > MAX_DESTRUCTIVE_TARGETS:
+                    raise ValueError(f'안전 제한 초과: 한 번에 최대 {MAX_DESTRUCTIVE_TARGETS}명까지만 타임아웃할 수 있습니다.')
+                until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+                for member in targets:
+                    await member.timeout(until, reason=reason)
+                detail = (
+                    f'멤버 {len(targets)}명 {minutes}분 타임아웃 완료'
+                    if targets
+                    else '대상 멤버가 없어 타임아웃하지 않았습니다'
+                )
+
+            elif tool_name == 'unban_member':
+                raw_uid = str(args.get('user_id') or '').strip()
+                if not raw_uid.isdigit():
+                    raise ValueError('차단 해제할 user_id는 숫자 ID여야 합니다.')
+                reason = str(args.get('reason') or 'SkillCord 차단 해제').strip()
+                await guild.unban(discord.Object(id=int(raw_uid)), reason=reason)
+                detail = f'멤버(ID: {raw_uid}) 차단 해제 완료'
 
             else:
                 raise ValueError(f'허용되지 않은 Tool입니다: {tool_name}')

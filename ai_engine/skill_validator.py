@@ -34,12 +34,28 @@ MAX_STEPS = 10
 # 멤버 목록을 만들어 다음 단계로 넘기는 Tool (실행기가 ctx['members']에 담는다)
 MEMBER_SOURCE_TOOLS = {'get_members', 'get_member_by_id', 'get_members_by_role', 'filter_members_by_join_date'}
 # 멤버를 대상으로 동작하는 Tool. user_id를 비우면 앞 단계의 멤버 목록이 대상이 된다
-MEMBER_TARGET_TOOLS = {'assign_role', 'remove_role', 'kick_member', 'ban_member'}
+MEMBER_TARGET_TOOLS = {
+    'assign_role',
+    'remove_role',
+    'kick_member',
+    'ban_member',
+    'timeout_member',
+    'set_nickname',
+    'send_dm',
+}
 DATE_FORMAT = '%Y-%m-%d'  # 실행기(_parse_date)와 같은 형식
 MAX_MEMBER_LIMIT = 500  # 실행기 get_members가 가져오는 최대 인원
+MAX_PURGE_LIMIT = 100
+MAX_TIMEOUT_MINUTES = 40320  # Discord 최대 28일
+MAX_VOICE_USER_LIMIT = 99
 # 앞 단계의 멤버 목록을 새 목록으로 바꾸는 Tool (filter_members_by_join_date는 앞 목록을 좁힌다)
 MEMBER_REPLACE_TOOLS = {'get_members', 'get_member_by_id', 'get_members_by_role'}
-_ACTION_NAMES = {'kick_member': '강퇴', 'ban_member': '차단', 'remove_role': '역할 제거'}
+_ACTION_NAMES = {
+    'kick_member': '강퇴',
+    'ban_member': '차단',
+    'remove_role': '역할 제거',
+    'timeout_member': '타임아웃',
+}
 
 # 장착할 때 실제 값으로 바꿔 넣는 자리표시 글 (실행기 PLACEHOLDER_VALUES와 같은 값)
 PLACEHOLDER_VALUES = {'대상역할', '대상멤버ID', '대상채널ID'}
@@ -162,6 +178,18 @@ def check_args(tool_name: str, args: dict, has_previous_step: bool) -> list[str]
     if tool_name == 'get_members' and 'limit' in args and _type_ok(args['limit'], 'integer'):
         if not 1 <= args['limit'] <= MAX_MEMBER_LIMIT:
             problems.append(f'get_members의 limit은 1~{MAX_MEMBER_LIMIT} 사이여야 합니다 (지금: {args["limit"]}).')
+    if tool_name == 'purge_messages' and 'limit' in args and _type_ok(args['limit'], 'integer'):
+        if not 1 <= args['limit'] <= MAX_PURGE_LIMIT:
+            problems.append(f'purge_messages의 limit은 1~{MAX_PURGE_LIMIT} 사이여야 합니다 (지금: {args["limit"]}).')
+    if tool_name == 'timeout_member' and 'minutes' in args and _type_ok(args['minutes'], 'integer'):
+        if not 1 <= args['minutes'] <= MAX_TIMEOUT_MINUTES:
+            problems.append(f'timeout_member의 minutes는 1~{MAX_TIMEOUT_MINUTES} 사이여야 합니다 (지금: {args["minutes"]}).')
+    if tool_name == 'create_voice_channel' and 'user_limit' in args and _type_ok(args['user_limit'], 'integer'):
+        if not 0 <= args['user_limit'] <= MAX_VOICE_USER_LIMIT:
+            problems.append(f'create_voice_channel의 user_limit은 0~{MAX_VOICE_USER_LIMIT} 사이여야 합니다 (지금: {args["user_limit"]}).')
+    if tool_name == 'create_role' and args.get('color') not in ('', None):
+        if not re.match(r'^#?[0-9a-fA-F]{6}$', str(args['color']).strip()):
+            problems.append(f'create_role의 color는 #5865F2 같은 6자리 16진수여야 합니다 (지금: {args["color"]}).')
     if tool_name == 'filter_members_by_join_date':
         dates = {key: args.get(key) for key in ('before', 'after') if args.get(key) not in ('', None)}
         if not dates:
@@ -210,7 +238,7 @@ def find_step_errors(steps) -> list[tuple[str, str]]:
             errors.append((ERROR_INVALID_ARGS, f'{idx}번째 step: {problem}'))
 
         if tool_name in MEMBER_TARGET_TOOLS and _targets_previous_members(args):
-            if member_source == 'all' and tool_name in HIGH_RISK_TOOLS:
+            if member_source == 'all' and tool_name in _ACTION_NAMES:
                 errors.append((
                     ERROR_INVALID_ARGS,
                     f'{idx}번째 step: 서버 전체 멤버를 대상으로 {_ACTION_NAMES[tool_name]}할 수 없습니다. '

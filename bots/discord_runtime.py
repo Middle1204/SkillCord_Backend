@@ -30,12 +30,12 @@ from ai_engine.tool_planner import plan_tools_for_request
 from skills.models import Category, Skill
 
 from .crypto import decrypt_bot_token
-from .executor import SkillExecutionResult, execute_skill_steps, sanitize_command_name
+from .executor import SkillExecutionResult, execute_skill_steps, infer_slash_params, sanitize_command_name
 from .models import Bot, BotExecutionLog, BotInstalledSkill
 
 logger = logging.getLogger(__name__)
 
-RESERVED_COMMANDS = {'skills', 'run', 'create_skill'}
+RESERVED_COMMANDS = {'skills', 'run', 'create_skill', 'rename_command'}
 PRIVILEGED_START_TIMEOUT_SEC = 10.0
 BASIC_START_TIMEOUT_SEC = 12.0
 INTENT_PORTAL_GUIDE = (
@@ -317,6 +317,46 @@ def _db_save_and_optionally_install_skill(
     return {'skill_id': skill.id, 'skill_name': skill.name, 'command_name': cmd_name, 'installed': installed}
 
 
+def _db_rename_installed_command(bot_id: int, current_name: str, new_name: str) -> dict[str, Any]:
+    """장착된 Skill의 슬래시 명령어 이름을 변경한다 (예: /역할추가 → /역할패널)."""
+    close_old_connections()
+    cur_norm = sanitize_command_name(current_name.lstrip('/'))
+    new_norm = sanitize_command_name(new_name.lstrip('/'))
+    if not new_name.strip().lstrip('/') or new_norm == 'skill':
+        raise ValueError('유효한 새 명령어 이름을 입력해 주세요 (한글·영문 소문자·숫자·_-).')
+    if new_norm in RESERVED_COMMANDS:
+        raise ValueError(f'`/{new_norm}`은 기본 예약 명령어라 사용할 수 없습니다.')
+
+    rows = list(
+        BotInstalledSkill.objects.filter(bot_id=bot_id, skill__status=Skill.STATUS_ACTIVE)
+        .select_related('skill')
+    )
+    target = None
+    for row in rows:
+        eff = sanitize_command_name(row.command_name or row.skill.name, fallback_id=row.skill_id)
+        if eff == cur_norm or row.skill.name.lower() == current_name.strip().lstrip('/').lower():
+            target = row
+            break
+    if target is None:
+        raise ValueError(f'`/{cur_norm}` 명령어에 연결된 장착 Skill을 찾을 수 없습니다.')
+
+    for row in rows:
+        if row.pk == target.pk:
+            continue
+        other_eff = sanitize_command_name(row.command_name or row.skill.name, fallback_id=row.skill_id)
+        if other_eff == new_norm:
+            raise ValueError(f'`/{new_norm}` 명령어는 이미 `{row.skill.name}` Skill이 사용 중입니다.')
+
+    old_eff = sanitize_command_name(target.command_name or target.skill.name, fallback_id=target.skill_id)
+    target.command_name = new_norm
+    target.save(update_fields=['command_name'])
+    return {
+        'old_name': old_eff,
+        'new_name': new_norm,
+        'skill_name': target.skill.name,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Discord Interactive Views (Approval + AI Skill Builder Buttons)
 # ---------------------------------------------------------------------------
@@ -594,6 +634,29 @@ class SkillCordBot(discord.Client):
             embed, view = await bot_ref._build_ai_plan_response(prompt)
             await interaction.followup.send(embed=embed, view=view)
 
+        @self.tree.command(name='rename_command', description='장착된 Skill의 슬래시 명령어 이름을 변경합니다 (예: 역할추가 → 역할패널).')
+        @app_commands.describe(current='기존 명령어 이름', new_name='새 명령어 이름 (한글/영문/숫자/_/-)')
+        async def rename_command_cmd(interaction: discord.Interaction, current: str, new_name: str) -> None:
+            if not _is_authorized_actor(bot_ref.owner_discord_id, interaction.user, interaction.guild):
+                await interaction.response.send_message(
+                    '서버 관리자 또는 봇 등록 소유자만 명령어 이름을 수정할 수 있습니다.',
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer(ephemeral=False)
+            try:
+                changed = await sync_to_async(_db_rename_installed_command)(
+                    bot_ref.bot_id,
+                    current,
+                    new_name,
+                )
+                await bot_ref.sync_commands(guild_id=interaction.guild_id)
+                await interaction.followup.send(
+                    f'✅ `{changed["skill_name"]}` 명령어를 `/{changed["old_name"]}` → **`/{changed["new_name"]}`**(으)로 변경하고 동기화했습니다!'
+                )
+            except ValueError as exc:
+                await interaction.followup.send(f'❌ 명령어 변경 실패: {exc}')
+
     async def _build_ai_plan_response(
         self,
         prompt: str,
@@ -745,11 +808,13 @@ class SkillCordBot(discord.Client):
             registered.append(cmd_name)
 
             captured = dict(item)
+            slash_params = infer_slash_params(captured['steps'], captured['custom_config'])
+            captured['slash_params'] = slash_params
             self.tree.add_command(
                 app_commands.Command(
                     name=cmd_name,
                     description=captured['description'][:100],
-                    callback=self._make_skill_slash_callback(captured),
+                    callback=self._make_skill_slash_callback(captured, slash_params),
                 )
             )
 
@@ -764,11 +829,22 @@ class SkillCordBot(discord.Client):
         self.synced_commands = registered
         return registered
 
-    def _make_skill_slash_callback(self, item: dict[str, Any]):
-        """discord.py CommandTree가 옵션을 오인하지 않도록 단일 interaction 인자 콜백을 생성한다."""
+    def _make_skill_slash_callback(
+        self,
+        item: dict[str, Any],
+        slash_params: Optional[list[str]] = None,
+    ):
+        """Skill steps에 필요한 인자(member/role/channel)에 맞춰 Discord 슬래시 콜백을 생성한다."""
         bot_ref = self
+        params = tuple(slash_params if slash_params is not None else infer_slash_params(item['steps'], item['custom_config']))
 
-        async def _dynamic_callback(interaction: discord.Interaction) -> None:
+        async def _execute(
+            interaction: discord.Interaction,
+            *,
+            member: Optional[discord.Member] = None,
+            role: Optional[discord.Role] = None,
+            channel: Optional[discord.TextChannel] = None,
+        ) -> None:
             if item['risk_level'] == Skill.RISK_HIGH and not _is_authorized_actor(
                 bot_ref.owner_discord_id, interaction.user, interaction.guild
             ):
@@ -778,13 +854,20 @@ class SkillCordBot(discord.Client):
                 )
                 return
             await interaction.response.defer(ephemeral=False)
+            runtime_config = dict(item['custom_config'] or {})
+            if role is not None:
+                runtime_config['role_name'] = role.name
+            if member is not None:
+                runtime_config['user_id'] = str(member.id)
+            if channel is not None:
+                runtime_config['channel_id'] = str(channel.id)
             result = await bot_ref.run_steps_with_channel_approval(
                 guild=interaction.guild,
-                channel=interaction.channel,
+                channel=channel or interaction.channel,
                 skill_id=item['skill_id'],
                 skill_name=item['skill_name'],
                 steps=item['steps'],
-                custom_config=item['custom_config'],
+                custom_config=runtime_config,
                 trigger_source=BotExecutionLog.SOURCE_SLASH,
                 actor_name=interaction.user.display_name,
                 actor_discord_id=str(interaction.user.id),
@@ -792,7 +875,53 @@ class SkillCordBot(discord.Client):
             prefix = '✅' if result.status == 'success' else ('🛑' if result.status == 'cancelled' else '❌')
             await interaction.followup.send(f'{prefix} **{item["skill_name"]}** 결과: {result.summary}')
 
-        return _dynamic_callback
+        # from __future__ import annotations 환경에서도 discord.py가 실제 타입을 읽도록 명시적 어노테이션 부여
+        if params == ('member',):
+            async def _cb(interaction, member):
+                await _execute(interaction, member=member)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'return': None}
+            return app_commands.describe(member='대상 멤버 (@유저)')(_cb)
+
+        if params == ('role',):
+            async def _cb(interaction, role):
+                await _execute(interaction, role=role)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'role': discord.Role, 'return': None}
+            return app_commands.describe(role='대상 역할 (@역할)')(_cb)
+
+        if params == ('channel',):
+            async def _cb(interaction, channel):
+                await _execute(interaction, channel=channel)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'channel': discord.TextChannel, 'return': None}
+            return app_commands.describe(channel='대상 채널 (#채널)')(_cb)
+
+        if params == ('member', 'role'):
+            async def _cb(interaction, member, role):
+                await _execute(interaction, member=member, role=role)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'role': discord.Role, 'return': None}
+            return app_commands.describe(member='대상 멤버 (@유저)', role='대상 역할 (@역할)')(_cb)
+
+        if params == ('member', 'channel'):
+            async def _cb(interaction, member, channel):
+                await _execute(interaction, member=member, channel=channel)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'channel': discord.TextChannel, 'return': None}
+            return app_commands.describe(member='대상 멤버 (@유저)', channel='대상 채널 (#채널)')(_cb)
+
+        if params == ('role', 'channel'):
+            async def _cb(interaction, role, channel):
+                await _execute(interaction, role=role, channel=channel)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'role': discord.Role, 'channel': discord.TextChannel, 'return': None}
+            return app_commands.describe(role='대상 역할 (@역할)', channel='대상 채널 (#채널)')(_cb)
+
+        if params == ('member', 'role', 'channel'):
+            async def _cb(interaction, member, role, channel):
+                await _execute(interaction, member=member, role=role, channel=channel)
+            _cb.__annotations__ = {'interaction': discord.Interaction, 'member': discord.Member, 'role': discord.Role, 'channel': discord.TextChannel, 'return': None}
+            return app_commands.describe(member='대상 멤버 (@유저)', role='대상 역할 (@역할)', channel='대상 채널 (#채널)')(_cb)
+
+        async def _cb(interaction):
+            await _execute(interaction)
+        _cb.__annotations__ = {'interaction': discord.Interaction, 'return': None}
+        return _cb
 
     async def on_ready(self) -> None:
         try:
