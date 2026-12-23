@@ -321,6 +321,33 @@ class LiveTestRound2Tests(unittest.TestCase):
                  _step(3, 'get_members_by_role', role_name='인증'), _step(4, 'kick_member', user_id='123456789012345678')]
         self.assertEqual(find_step_errors(steps), [])
 
+    def test_missing_order_keeps_written_order(self):
+        for tool, args in (('kick_member', {}), ('assign_role', {'role_name': '인증'})):
+            with self.subTest(tool=tool):
+                payload = {'steps': [
+                    _step(1, 'get_members_by_role', role_name='신입'),
+                    {'tool': tool, 'args': args},
+                ]}
+                self.assertTrue(validate_skill(payload).is_valid)
+                tools = [s['tool'] for s in payload['steps'] if s['tool'] != 'request_user_approval']
+                self.assertEqual(tools, ['get_members_by_role', tool])
+                self.assertEqual([s['order'] for s in payload['steps']], list(range(1, len(payload['steps']) + 1)))
+
+    def test_placeholder_user_id_after_all_members_is_rejected(self):
+        for tool, args in (('kick_member', {}), ('ban_member', {}), ('remove_role', {'role_name': '신입'})):
+            with self.subTest(tool=tool):
+                steps = [_step(1, 'get_members', limit=100), _step(2, tool, user_id=' 대상멤버ID ', **args)]
+                self.assertEqual(_codes(find_step_errors(steps)), [ERROR_INVALID_ARGS])
+
+    def test_placeholder_user_id_after_lost_condition_is_rejected(self):
+        steps = [_step(1, 'get_members_by_role', role_name='신입'), _step(2, 'send_channel_message', summary=True),
+                 _step(3, 'get_members_by_role', role_name='인증'), _step(4, 'kick_member', user_id='대상멤버ID')]
+        self.assertEqual(_codes(find_step_errors(steps)), [ERROR_INVALID_ARGS])
+
+    def test_placeholder_user_id_after_role_lookup_is_allowed(self):
+        steps = [_step(1, 'get_members_by_role', role_name='신입'), _step(2, 'kick_member', user_id='대상멤버ID')]
+        self.assertEqual(find_step_errors(steps), [])
+
     def test_get_members_limit_range(self):
         for limit in (0, -1, 501):
             self.assertEqual(_codes(find_step_errors([_step(1, 'get_members', limit=limit)])), [ERROR_INVALID_ARGS], limit)
