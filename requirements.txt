@@ -10,6 +10,7 @@ django-allauth==65.23.1
 django-cors-headers==4.9.0
 djangorestframework==3.18.3
 djangorestframework_simplejwt==5.5.1
+drf-spectacular==0.30.0
 idna==3.21
 oauthlib==4.0.1
 openai>=1.60.0

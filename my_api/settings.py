@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     'allauth.socialaccount',
     'dj_rest_auth.registration',
     'rest_framework_simplejwt',
+    'drf_spectacular',
 
     # Django built-in
     'django.contrib.admin',
@@ -137,9 +138,17 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 12,
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_THROTTLE_RATES': {
         'agent_generate': '5/min',
     },
+}
+
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'SkillCord API',
+    'DESCRIPTION': 'SkillCord 백엔드 REST API 문서 (인증·봇·스킬·커뮤니티·AI 에이전트·추천)',
+    'VERSION': '1.0.0',
+    'SERVE_INCLUDE_SCHEMA': False,
 }
 
 ACCOUNT_EMAIL_VERIFICATION = 'none'
